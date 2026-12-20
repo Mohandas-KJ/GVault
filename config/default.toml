@@ -27,3 +27,21 @@ require_encryption = true
 [ui]
 # Disable ANSI color output (also honors NO_COLOR environment variable)
 no_color = false
+
+[compression]
+# Zstandard compression level (recommended: 1 or 3; valid range 1..=19)
+zstd_level = 3
+# Minimum estimated savings percentage required to recommend compression
+min_savings_percent = 5.0
+# Minimum absolute savings (MB) for large directories (>= 1 GB)
+min_savings_mb = 64
+# Baseline LAN bandwidth estimate (Mbps) for CPU-vs-network cost analysis
+estimated_network_mbps = 1000.0
+# Total representative sampling read budget (MB)
+sample_budget_mb = 24
+# Size of each sampled slice (KB)
+sample_chunk_kb = 128
+# Maximum number of distinct files to sample
+max_sampled_files = 48
+# Prefer LZ4 when compression speed matters and Zstd isn't dramatically smaller
+prefer_lz4_ratio_margin_percent = 3.0

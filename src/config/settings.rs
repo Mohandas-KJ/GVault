@@ -17,6 +17,7 @@ use crate::DEFAULT_DISCOVERY_TIMEOUT_SECS;
 pub struct Config {
     pub discovery: DiscoveryConfig,
     pub security: SecurityConfig,
+    pub compression: CompressionConfig,
     pub ui: UiConfig,
     pub vault: Option<SavedVault>,
 }
@@ -26,6 +27,7 @@ impl Default for Config {
         Self {
             discovery: DiscoveryConfig::default(),
             security: SecurityConfig::default(),
+            compression: CompressionConfig::default(),
             ui: UiConfig::default(),
             vault: None,
         }
@@ -83,6 +85,43 @@ impl Default for SecurityConfig {
         Self {
             prefer_smb3: true,
             require_encryption: true,
+        }
+    }
+}
+
+/// Intelligent compression analysis parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressionConfig {
+    /// Zstandard level (recommended 1 or 3; clamped to 1..=19).
+    pub zstd_level: i32,
+    /// Minimum estimated storage savings (%) before recommending compression.
+    pub min_savings_percent: f64,
+    /// Minimum estimated absolute savings (MB) for large directories (>= 1 GB).
+    pub min_savings_mb: u64,
+    /// Estimated LAN throughput in Mbps used to compare CPU time vs network transfer time.
+    pub estimated_network_mbps: f64,
+    /// Maximum total bytes (in MB) read while sampling files.
+    pub sample_budget_mb: u64,
+    /// Size of each sampled window (in KB).
+    pub sample_chunk_kb: u64,
+    /// Maximum number of distinct files sampled across the directory tree.
+    pub max_sampled_files: usize,
+    /// If Zstd saves fewer than this many extra percentage points over LZ4, prefer faster LZ4.
+    pub prefer_lz4_ratio_margin_percent: f64,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            zstd_level: 3,
+            min_savings_percent: 5.0,
+            min_savings_mb: 64,
+            estimated_network_mbps: 1000.0,
+            sample_budget_mb: 24,
+            sample_chunk_kb: 128,
+            max_sampled_files: 48,
+            prefer_lz4_ratio_margin_percent: 3.0,
         }
     }
 }

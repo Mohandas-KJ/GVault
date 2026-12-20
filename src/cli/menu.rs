@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::progress::DiscoveryDisplay;
 use crate::cli::Theme;
+use crate::compression::CompressionAlgorithm;
 use crate::config::{Config, SavedVault};
 use crate::connection::credentials::{
     credential_target_for_host, load_credentials, store_credentials, Credentials,
@@ -26,6 +27,8 @@ use crate::connection::smb::{
 };
 use crate::discovery::scanner::{run_discovery, DiscoveryCancel};
 use crate::discovery::{DiscoveredServer, DiscoveryEvent, DiscoverySource};
+use crate::scanner::analyzer::{analyze_directory, format_bytes, Phase2Analysis, TransferPlan};
+use crate::scanner::enumerator::sanitize_package_name;
 use crate::utils::filesystem::normalize_vault_path;
 use crate::vault::marker::{create_marker, verify_marker, MarkerCheckResult, VaultMarker};
 use crate::VERSION;
@@ -958,7 +961,447 @@ fn print_ready_summary(theme: Theme, ready: &ReadyVault) {
     );
     println!("{}", theme.divider());
     println!(
-        "  {} Phase 1 complete. Ready for file analysis & transfer (Phase 2).",
+        "  {} Phase 1 complete. Ready for file analysis & transfer planning (Phase 2).",
+        theme.badge_ok()
+    );
+    println!();
+}
+
+/// Interactive Phase 2 workflow:
+/// game name -> source directory -> read-only enumeration -> representative sampling
+/// -> integrity warnings -> compression comparison table / auto direct-transfer -> `TransferPlan`.
+pub async fn run_phase2(
+    theme: Theme,
+    config: &Config,
+    preset_game: Option<String>,
+    preset_source: Option<std::path::PathBuf>,
+) -> Result<Option<TransferPlan>> {
+    println!();
+    print!("{}", theme.section_header("PHASE 2 — SOURCE & COMPRESSION"));
+
+    let game_name = match preset_game {
+        Some(g) if !g.trim().is_empty() => {
+            println!(
+                "  {} {} {}",
+                theme.dim("Game / Project:"),
+                theme.paint(g.trim(), Theme::HIGHLIGHT, true),
+                theme.dim(&format!("(package: {}.valv)", sanitize_package_name(&g)))
+            );
+            g.trim().to_string()
+        }
+        _ => loop {
+            println!("  {} Enter Game Name:", theme.badge_info());
+            let name = prompt_line(theme, "  > ")?;
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            if !trimmed.is_empty() {
+                break trimmed.to_string();
+            }
+            println!("  {} Game name cannot be empty.", theme.badge_warn());
+        },
+    };
+
+    let source_path = match preset_source {
+        Some(p) => {
+            println!(
+                "  {} {}",
+                theme.dim("Source Dir    :"),
+                theme.paint(&p.display().to_string(), Theme::HIGHLIGHT, true)
+            );
+            p
+        }
+        None => loop {
+            println!();
+            println!("  {} Enter Source Location (read-only scan):", theme.badge_info());
+            let raw = prompt_line(theme, "  > ")?;
+            let trimmed = raw.trim().trim_matches('"');
+            if trimmed.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            let p = std::path::PathBuf::from(trimmed);
+            if p.exists() && p.is_dir() {
+                break p;
+            }
+            println!(
+                "  {} Directory does not exist or is not a folder: {}",
+                theme.badge_warn(),
+                trimmed
+            );
+        },
+    };
+
+    println!();
+    println!(
+        "  {} Scanning directory tree (strictly read-only — source files are never modified)...",
+        theme.badge_info()
+    );
+
+    let comp_cfg = config.compression.clone();
+    let src_owned = source_path.clone();
+    let interactive_tty = io::stdout().is_terminal();
+
+    let analysis = tokio::task::spawn_blocking(move || {
+        analyze_directory(
+            &src_owned,
+            &comp_cfg,
+            |files, bytes| {
+                if interactive_tty {
+                    let _ = write!(
+                        io::stdout(),
+                        "\r  {} Enumerated {} files ({})...      ",
+                        "*",
+                        files,
+                        format_bytes(bytes)
+                    );
+                    let _ = io::stdout().flush();
+                }
+            },
+            |done, total, sampled_bytes| {
+                if interactive_tty {
+                    let _ = write!(
+                        io::stdout(),
+                        "\r  {} Sampling {}/{} files ({})...      ",
+                        "*",
+                        done,
+                        total,
+                        format_bytes(sampled_bytes)
+                    );
+                    let _ = io::stdout().flush();
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("analysis task panicked: {}", e))??;
+
+    if interactive_tty {
+        let mut out = io::stdout();
+        write!(out, "\r{}\r", " ".repeat(72))?;
+        out.flush()?;
+    }
+
+    // Integrity safety check BEFORE deciding transfer strategy
+    if !check_source_integrity_warnings(theme, &analysis)? {
+        return Ok(None);
+    }
+
+    print_phase2_inventory(theme, &analysis);
+    let chosen_algo = select_compression_strategy(theme, &analysis)?;
+
+    let plan = TransferPlan::from_analysis(
+        game_name,
+        analysis,
+        chosen_algo,
+        config.compression.zstd_level.clamp(1, 19),
+    );
+    print_transfer_plan_summary(theme, &plan);
+    Ok(Some(plan))
+}
+
+fn check_source_integrity_warnings(theme: Theme, analysis: &Phase2Analysis) -> Result<bool> {
+    let snap = &analysis.snapshot;
+    let est = &analysis.estimate;
+
+    if !snap.symlinks.is_empty() {
+        println!(
+            "  {} Detected {} symlink(s)/junction(s) — skipped recursion to prevent loops/external copies.",
+            theme.badge_warn(),
+            snap.symlinks.len()
+        );
+        for s in snap.symlinks.iter().take(5) {
+            println!(
+                "      {} {}",
+                theme.dim("->"),
+                theme.dim(&s.relative_path)
+            );
+        }
+        if snap.symlinks.len() > 5 {
+            println!(
+                "      {}",
+                theme.dim(&format!("...and {} more", snap.symlinks.len() - 5))
+            );
+        }
+    }
+
+    let has_inaccessible = !snap.skipped.is_empty() || !est.unreadable_samples.is_empty();
+    if has_inaccessible {
+        println!();
+        println!(
+            "  {} INTEGRITY WARNING: Some files could not be read!",
+            theme.badge_err()
+        );
+        println!(
+            "{}",
+            theme.dim("    If the game or launcher is currently running, close it first to avoid corruption.")
+        );
+        for entry in snap.skipped.iter().take(5) {
+            println!(
+                "      {} {} ({})",
+                theme.badge_err(),
+                entry.relative_path,
+                theme.dim(&entry.reason)
+            );
+        }
+        for (path, reason) in est.unreadable_samples.iter().take(5) {
+            println!(
+                "      {} {} ({})",
+                theme.badge_err(),
+                path,
+                theme.dim(reason)
+            );
+        }
+        let extra = snap.skipped.len().saturating_sub(5)
+            + est.unreadable_samples.len().saturating_sub(5);
+        if extra > 0 {
+            println!("      {}", theme.dim(&format!("...and {} more", extra)));
+        }
+        println!();
+        if !confirm_default_no(
+            theme,
+            "Continue anyway with unreadable/skipped entries? (Not recommended)",
+        )? {
+            println!("  {} Aborted to protect game integrity.", theme.badge_info());
+            return Ok(false);
+        }
+    }
+
+    if snap.file_count() == 0 {
+        println!(
+            "  {} Source directory contains 0 files (only {} empty director{}).",
+            theme.badge_warn(),
+            snap.empty_dirs.len(),
+            if snap.empty_dirs.len() == 1 { "y" } else { "ies" }
+        );
+    }
+
+    Ok(true)
+}
+
+fn print_phase2_inventory(theme: Theme, analysis: &Phase2Analysis) {
+    let snap = &analysis.snapshot;
+    let est = &analysis.estimate;
+
+    println!(
+        "  {} Scan complete in {:.2}s — {} files, {} total, {} empty dir(s)",
+        theme.badge_ok(),
+        est.elapsed_ms as f64 / 1000.0,
+        snap.file_count(),
+        theme.paint(&format_bytes(snap.total_bytes), Theme::HIGHLIGHT, true),
+        snap.empty_dirs.len()
+    );
+    println!(
+        "  {} Sampled {} across {} representative file(s) (read-only)",
+        theme.badge_info(),
+        format_bytes(est.bytes_sampled),
+        est.files_sampled
+    );
+
+    if !snap.category_bytes.is_empty() {
+        println!();
+        for (cat, &bytes) in &snap.category_bytes {
+            let count = snap.category_counts.get(cat).copied().unwrap_or(0);
+            let pct = if snap.total_bytes > 0 {
+                (bytes as f64 / snap.total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "    {:<20} {:>10}  ({:>5.1}%)  {}",
+                theme.dim(cat.label()),
+                format_bytes(bytes),
+                pct,
+                theme.dim(&format!("{} files", count))
+            );
+        }
+    }
+}
+
+fn select_compression_strategy(
+    theme: Theme,
+    analysis: &Phase2Analysis,
+) -> Result<CompressionAlgorithm> {
+    let est = &analysis.estimate;
+    let rec = &analysis.recommendation;
+
+    println!();
+    print!("{}", theme.section_header("COMPRESSION ANALYSIS (ESTIMATES)"));
+    println!(
+        "  {} {}",
+        theme.dim("Original Size:"),
+        theme.paint(&format_bytes(est.original_bytes), Theme::HIGHLIGHT, true)
+    );
+    println!(
+        "{}",
+        theme.dim("  Note: Final sizes are estimates based on representative sampling.")
+    );
+    println!();
+
+    let border = "+--------------+-------------+-------------+-----------+";
+    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+    println!(
+        "  {} {:<12} {} {:>11} {} {:>11} {} {:>9} {}",
+        theme.paint("|", Theme::BEVEL, false),
+        theme.paint("Technology", Theme::ACCENT, true),
+        theme.paint("|", Theme::BEVEL, false),
+        theme.paint("Est. Saved", Theme::ACCENT, true),
+        theme.paint("|", Theme::BEVEL, false),
+        theme.paint("Est. Final", Theme::ACCENT, true),
+        theme.paint("|", Theme::BEVEL, false),
+        theme.paint("Savings", Theme::ACCENT, true),
+        theme.paint("|", Theme::BEVEL, false),
+    );
+    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+
+    let z_tag = if rec.algorithm == CompressionAlgorithm::Zstd {
+        format!("  {}", theme.paint("← RECOMMENDED", Theme::PRIMARY, true))
+    } else {
+        String::new()
+    };
+    let l_tag = if rec.algorithm == CompressionAlgorithm::Lz4 {
+        format!("  {}", theme.paint("← RECOMMENDED", Theme::PRIMARY, true))
+    } else {
+        String::new()
+    };
+
+    println!(
+        "  {} {:<12} {} {:>11} {} {:>11} {} {:>8.1}% {}{}",
+        theme.paint("|", Theme::BEVEL, false),
+        "Zstandard",
+        theme.paint("|", Theme::BEVEL, false),
+        format_bytes(est.zstd.estimated_savings_bytes),
+        theme.paint("|", Theme::BEVEL, false),
+        format_bytes(est.zstd.estimated_final_bytes),
+        theme.paint("|", Theme::BEVEL, false),
+        est.zstd.savings_percent,
+        theme.paint("|", Theme::BEVEL, false),
+        z_tag
+    );
+    println!(
+        "  {} {:<12} {} {:>11} {} {:>11} {} {:>8.1}% {}{}",
+        theme.paint("|", Theme::BEVEL, false),
+        "LZ4",
+        theme.paint("|", Theme::BEVEL, false),
+        format_bytes(est.lz4.estimated_savings_bytes),
+        theme.paint("|", Theme::BEVEL, false),
+        format_bytes(est.lz4.estimated_final_bytes),
+        theme.paint("|", Theme::BEVEL, false),
+        est.lz4.savings_percent,
+        theme.paint("|", Theme::BEVEL, false),
+        l_tag
+    );
+    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+    println!();
+
+    // Per PLAN.md 4.3 & 2.4: skip the menu when compression is not recommended!
+    if rec.skip_menu {
+        println!(
+            "  {} Recommended: {}",
+            theme.badge_info(),
+            theme.paint("Direct Transfer", Theme::PRIMARY, true)
+        );
+        println!("    {}", theme.dim(&rec.reason));
+        println!(
+            "    {}",
+            theme.dim("Skipping compression selection menu and proceeding directly.")
+        );
+        return Ok(CompressionAlgorithm::None);
+    }
+
+    println!(
+        "  {} Recommended: {}",
+        theme.badge_ok(),
+        theme.paint(rec.algorithm.display_name(), Theme::PRIMARY, true)
+    );
+    println!("    {}", theme.dim(&rec.reason));
+    println!(
+        "    {}",
+        theme.dim(&format!(
+            "Measured speed (1 thread): Zstd ~{:.0} MB/s  |  LZ4 ~{:.0} MB/s  |  Cores used: {}",
+            est.zstd.measured_speed_mbps, est.lz4.measured_speed_mbps, rec.effective_cores
+        ))
+    );
+    println!();
+
+    let rec_badge = |algo: CompressionAlgorithm| {
+        if rec.algorithm == algo {
+            format!(" {}", theme.paint("[Recommended]", Theme::PRIMARY, true))
+        } else {
+            String::new()
+        }
+    };
+
+    println!(
+        "  {} Zstandard (level {}){}",
+        theme.paint("[1]", Theme::ACCENT, true),
+        est.zstd_level,
+        rec_badge(CompressionAlgorithm::Zstd)
+    );
+    println!(
+        "  {} LZ4 (high-speed){}",
+        theme.paint("[2]", Theme::ACCENT, true),
+        rec_badge(CompressionAlgorithm::Lz4)
+    );
+    println!(
+        "  {} Direct Transfer (no compression){}",
+        theme.paint("[3]", Theme::ACCENT, true),
+        rec_badge(CompressionAlgorithm::None)
+    );
+    println!();
+
+    loop {
+        let choice = prompt_line(theme, "Select > ")?;
+        match choice.trim() {
+            "" => return Ok(rec.algorithm),
+            "1" => return Ok(CompressionAlgorithm::Zstd),
+            "2" => return Ok(CompressionAlgorithm::Lz4),
+            "3" => return Ok(CompressionAlgorithm::None),
+            _ => println!("  {} Enter 1, 2, or 3 (Enter accepts recommended).", theme.badge_warn()),
+        }
+    }
+}
+
+fn print_transfer_plan_summary(theme: Theme, plan: &TransferPlan) {
+    let est_final = match plan.strategy.algorithm {
+        CompressionAlgorithm::Zstd => plan.estimate.zstd.estimated_final_bytes,
+        CompressionAlgorithm::Lz4 => plan.estimate.lz4.estimated_final_bytes,
+        CompressionAlgorithm::None => plan.estimate.original_bytes,
+    };
+
+    println!();
+    print!("{}", theme.section_header("TRANSFER PLAN READY"));
+    println!(
+        "  {} {}",
+        theme.dim("Game         :"),
+        theme.paint(&plan.game_name, Theme::HIGHLIGHT, true)
+    );
+    println!(
+        "  {} {}",
+        theme.dim("Package Name :"),
+        theme.paint(&format!("{}.valv", plan.package_name), Theme::ACCENT, true)
+    );
+    println!(
+        "  {} {}",
+        theme.dim("Source       :"),
+        plan.snapshot.root_path.display()
+    );
+    println!(
+        "  {} {} across {} file(s) ({} empty dir(s))",
+        theme.dim("Inventory    :"),
+        format_bytes(plan.snapshot.total_bytes),
+        plan.snapshot.file_count(),
+        plan.snapshot.empty_dirs.len()
+    );
+    println!(
+        "  {} {} (est. final: {})",
+        theme.dim("Strategy     :"),
+        theme.paint(plan.strategy.algorithm.display_name(), Theme::PRIMARY, true),
+        format_bytes(est_final)
+    );
+    println!("{}", theme.divider());
+    println!(
+        "  {} Phase 2 complete. Source untouched; plan ready for streaming transfer (Phase 3).",
         theme.badge_ok()
     );
     println!();

@@ -1,10 +1,13 @@
 //! GVault CLI entrypoint.
 
+use std::path::PathBuf;
+
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use gvault::cli::menu::{run_phase1, RunOptions};
+use gvault::cli::menu::{run_phase1, run_phase2, RunOptions};
 use gvault::cli::Theme;
+use gvault::config::Config;
 use gvault::{APP_NAME, VERSION};
 
 #[derive(Debug, Parser)]
@@ -30,6 +33,14 @@ struct Args {
     #[arg(long)]
     reset: bool,
 
+    /// Run Phase 2 (read-only enumeration & compression analysis) directly on a local directory
+    #[arg(long, value_name = "DIR")]
+    analyze: Option<PathBuf>,
+
+    /// Game or project display name (used with Phase 2 / `--analyze`)
+    #[arg(long, value_name = "NAME")]
+    game: Option<String>,
+
     /// Disable colored terminal output
     #[arg(long)]
     no_color: bool,
@@ -53,7 +64,25 @@ async fn main() {
         .with_target(false)
         .try_init();
 
-    let theme = Theme::detect(args.no_color);
+    let mut theme = Theme::detect(args.no_color);
+
+    // Standalone Phase 2 mode: scan and analyze a local game directory without SMB setup
+    if let Some(dir) = args.analyze {
+        let config = Config::load().map(|(c, _)| c).unwrap_or_default();
+        if config.ui.no_color {
+            theme.color_enabled = false;
+        }
+        if let Err(err) = theme.print_banner(VERSION) {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        if let Err(err) = run_phase2(theme, &config, args.game, Some(dir)).await {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let opts = RunOptions {
         force_discover: args.discover,
         reset_config: args.reset,
@@ -61,13 +90,17 @@ async fn main() {
         timeout_override: args.timeout,
     };
 
-    if let Err(err) = run_phase1(theme, opts).await {
-        eprintln!(
-            "{} {} error: {:#}",
-            theme.badge_err(),
-            APP_NAME,
-            err
-        );
-        std::process::exit(1);
+    match run_phase1(theme, opts).await {
+        Ok(Some(ready)) => {
+            if let Err(err) = run_phase2(theme, &ready.config, args.game, None).await {
+                eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+                std::process::exit(1);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
     }
 }

@@ -1,4 +1,4 @@
-# GVault Architecture (Phase 1 Implemented)
+# GVault Architecture (Phases 1 & 2 Implemented)
 
 GVault is a **client-only** Rust utility that connects to existing Windows SMB or Samba shares with zero server-side software required.
 
@@ -8,13 +8,31 @@ GVault is a **client-only** Rust utility that connects to existing Windows SMB o
 |---|---|
 | `src/cli/mod.rs` | Exact `Banner.txt` wordmark with truecolor phosphor-green gradient, bevel shading, and `v1.0` pinned to the bottom-right corner |
 | `src/cli/progress.rs` | Live discovery progress bar, spinner, remaining timeout countdown, and streaming `[+]` server discoveries |
-| `src/cli/menu.rs` | Interactive Phase 1 workflow: saved vault prompt, LAN discovery, server selection, auth retry, host auto-merge destination setup, `.valv` verification |
+| `src/cli/menu.rs` | Interactive Phase 1 & Phase 2 workflows |
 | `src/discovery/scanner.rs` | Concurrent multi-mechanism SMB discovery: WS-Discovery (`239.255.255.250:3702`), mDNS/DNS-SD (`_smb._tcp.local.` on `224.0.0.251:5353`), ARP/neighbor cache, bounded TCP:445 subnet probe (safe on `169.254.0.0/16` link-local), NetBIOS (`UDP 137`) hostname resolution |
 | `src/connection/credentials.rs` | OS credential manager integration (`keyring`: Windows Credential Manager / Linux Secret Service) with `Zeroizing<String>` and redacted `Debug` |
 | `src/connection/smb.rs` | Native OS SMB session management (in-memory Win32 `WNetAddConnection2W` on Windows, zero argv password exposure), share listing (`net view`), SMB 3.x dialect & encryption inspection (`Get-SmbConnection` / `/proc/mounts`) |
 | `src/config/settings.rs` | TOML configuration persisted atomically to the OS application configuration directory (`config.toml`); stores zero plaintext passwords |
 | `src/vault/marker.rs` | `.valv` JSON marker creation, strict validation, UUID matching, missing/conflicting/malformed detection |
 | `src/utils/filesystem.rs` | Host-merged UNC path normalization, traversal rejection, atomic writes, write/read/delete permission probe |
+
+## Phase 2 Modules
+
+| Module | Responsibility |
+|---|---|
+| `src/scanner/enumerator.rs` | Strictly read-only directory walker preserving empty directories and restoration metadata; detects symlinks/NTFS junctions without recursing; flags unreadable/locked files; validates relative paths against traversal |
+| `src/compression/zstd.rs` | Lossless Zstandard codec wrapper (clamped levels `1..=19`, default `3`) |
+| `src/compression/lz4.rs` | Lossless size-prepended LZ4 block codec wrapper |
+| `src/compression/estimator.rs` | Stratified multi-file, multi-offset sampling estimator with magic-byte detection and CPU throughput measurement |
+| `src/scanner/analyzer.rs` | CPU-vs-network recommendation engine producing `TransferPlan`; auto-skips compression menu when Direct Transfer is optimal |
+
+## Game Integrity Guarantees (Phase 2)
+
+- Source directories are opened strictly read-only — never modified, moved, truncated, or deleted.
+- Symlinks and Windows NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) are recorded without recursing into loops or external directories.
+- Empty directories and file metadata (timestamps, read-only attribute, Unix permissions) are preserved in `DirectorySnapshot`.
+- Unreadable/locked files (e.g., running game or launcher) trigger an explicit abort-by-default integrity warning.
+- Both Zstandard and LZ4 are 100% lossless; `compress_if_smaller` automatically falls back to raw bytes whenever compression does not shrink a chunk.
 
 ## Discovery Flow
 
@@ -48,6 +66,9 @@ WS-Discovery  mDNS     Neighbor Cache
                 |
      Atomic config.toml Persistence
 ```
+
+## Important Locations:
+Client Location: C:\Users\USERNAME\AppData\Roaming\gvault\GVault\config\config.toml
 
 ## Security Guarantees Enforced in Phase 1
 
