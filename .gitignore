@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target/
+
+# Cargo lockfile (keep this line commented for applications)
+# Cargo.lock
+
+# Other dirs
+ai/
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+*.local
+
+# Rust profiling and coverage output
+*.profraw
+*.prof
+coverage/
+
+# Common logs and temporary files
+*.log
+*.tmp
+*.temp

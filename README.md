@@ -1,0 +1,2 @@
+# GVault
+An intelligent, client-side network storage utility for compressing, transferring, and managing large game installations and files over SMB with efficient streaming, integrity verification, and resumable transfers.
