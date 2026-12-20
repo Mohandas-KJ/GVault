@@ -1,0 +1,228 @@
+//! TOML-backed settings and saved vault metadata.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::utils::filesystem::atomic_write_file;
+use crate::DEFAULT_DISCOVERY_TIMEOUT_SECS;
+
+/// Top-level client configuration persisted to `<os_config_dir>/config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub discovery: DiscoveryConfig,
+    pub security: SecurityConfig,
+    pub ui: UiConfig,
+    pub vault: Option<SavedVault>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            discovery: DiscoveryConfig::default(),
+            security: SecurityConfig::default(),
+            ui: UiConfig::default(),
+            vault: None,
+        }
+    }
+}
+
+/// LAN discovery parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    /// Overall LAN discovery timeout in seconds (initially 120s per project plan).
+    pub timeout_secs: u64,
+    /// Maximum concurrent TCP port 445 connection attempts.
+    pub tcp_probe_concurrency: usize,
+    /// Per-host TCP port 445 connect timeout in milliseconds.
+    pub tcp_probe_timeout_ms: u64,
+    /// Hard cap on addresses scanned per private subnet (e.g. /24).
+    pub max_subnet_hosts: usize,
+    /// Hard cap on neighbor-cache probes on link-local (169.254.0.0/16) interfaces.
+    pub max_link_local_probes: usize,
+    pub enable_ws_discovery: bool,
+    pub enable_mdns: bool,
+    pub enable_neighbor_cache: bool,
+    pub enable_subnet_probe: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: DEFAULT_DISCOVERY_TIMEOUT_SECS,
+            tcp_probe_concurrency: 64,
+            tcp_probe_timeout_ms: 400,
+            max_subnet_hosts: 512,
+            max_link_local_probes: 128,
+            enable_ws_discovery: true,
+            enable_mdns: true,
+            enable_neighbor_cache: true,
+            enable_subnet_probe: true,
+        }
+    }
+}
+
+/// SMB security policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Prefer SMB 3.x where supported.
+    pub prefer_smb3: bool,
+    /// Refuse connections when SMB encryption is not negotiated (never silently downgrade).
+    pub require_encryption: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            prefer_smb3: true,
+            require_encryption: true,
+        }
+    }
+}
+
+/// Terminal UI preferences.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub no_color: bool,
+}
+
+/// Persisted metadata describing the initialized remote SMB vault location.
+///
+/// NOTE: Passwords are strictly forbidden here. Only the credential store key
+/// (`credential_target`) and optional non-secret username are retained.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedVault {
+    pub server_name: String,
+    pub server_ip: Option<String>,
+    pub share: String,
+    pub subpath: String,
+    pub unc_path: String,
+    pub vault_uuid: Uuid,
+    pub username: Option<String>,
+    pub credential_target: String,
+    pub last_connected: DateTime<Utc>,
+}
+
+impl SavedVault {
+    /// Returns the share root UNC path (`\\HOST\Share` or `//host/share`).
+    pub fn share_root(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"\\{}\{}", self.server_name, self.share)
+        }
+        #[cfg(not(windows))]
+        {
+            format!("//{}/{}", self.server_name, self.share)
+        }
+    }
+}
+
+impl Config {
+    /// Returns the OS-appropriate path to GVault's `config.toml`.
+    pub fn default_path() -> Result<PathBuf> {
+        if let Some(proj) = ProjectDirs::from("io", "gvault", "GVault") {
+            return Ok(proj.config_dir().join("config.toml"));
+        }
+        // Fallback when OS known-folder lookup is unavailable (e.g. restricted environments).
+        for var in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"] {
+            if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(base).join("gvault").join("config.toml"));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(PathBuf::from(home).join(".config").join("gvault").join("config.toml"));
+        }
+        anyhow::bail!("unable to resolve OS application configuration directory")
+    }
+
+    /// Load configuration from the default OS location, returning defaults if absent.
+    pub fn load() -> Result<(Self, PathBuf)> {
+        let path = Self::default_path()?;
+        let cfg = Self::load_from(&path)?;
+        Ok((cfg, path))
+    }
+
+    /// Load configuration from a specific path.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let parsed: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    /// Atomically persist configuration to the default OS location.
+    pub fn save(&self) -> Result<PathBuf> {
+        let path = Self::default_path()?;
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    /// Atomically persist configuration to a specific path.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
+        let header = "# GVault client configuration\n\
+                      # Credentials are stored separately in the OS credential manager.\n\n";
+        let full = format!("{}{}", header, serialized);
+        atomic_write_file(path, full.as_bytes())
+            .with_context(|| format!("failed to write config file {}", path.display()))
+    }
+
+    /// Remove any saved vault destination from the configuration and persist.
+    pub fn clear_vault(&mut self) {
+        self.vault = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_config_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.discovery.timeout_secs, 120);
+        assert!(cfg.security.require_encryption);
+
+        let vault = SavedVault {
+            server_name: "DELL-INSPIRON".into(),
+            server_ip: Some("192.168.1.42".into()),
+            share: "Storage".into(),
+            subpath: "VAULT".into(),
+            unc_path: r"\\DELL-INSPIRON\Storage\VAULT".into(),
+            vault_uuid: Uuid::new_v4(),
+            username: Some("gvault_user".into()),
+            credential_target: "smb:DELL-INSPIRON".into(),
+            last_connected: Utc::now(),
+        };
+        cfg.vault = Some(vault.clone());
+        cfg.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.to_lowercase().contains("password"));
+
+        let loaded = Config::load_from(&path).unwrap();
+        let loaded_vault = loaded.vault.unwrap();
+        assert_eq!(loaded_vault.server_name, "DELL-INSPIRON");
+        assert_eq!(loaded_vault.share, "Storage");
+        assert_eq!(loaded_vault.subpath, "VAULT");
+        assert_eq!(loaded_vault.vault_uuid, vault.vault_uuid);
+    }
+}

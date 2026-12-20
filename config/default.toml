@@ -1,0 +1,29 @@
+# GVault Default Configuration
+# Client-side only. Never store plaintext passwords in this file.
+
+[discovery]
+# Maximum time (seconds) to discover SMB servers on the LAN
+timeout_secs = 120
+# Maximum concurrent TCP port 445 connection probes
+tcp_probe_concurrency = 64
+# Per-host TCP port 445 connect timeout in milliseconds
+tcp_probe_timeout_ms = 400
+# Hard cap on hosts scanned inside a standard local subnet (e.g. /24)
+max_subnet_hosts = 512
+# Hard cap on neighbor-derived probes on link-local (169.254.0.0/16) links
+max_link_local_probes = 128
+enable_ws_discovery = true
+enable_mdns = true
+enable_neighbor_cache = true
+enable_subnet_probe = true
+
+[security]
+# Prefer SMB 3.x dialect where supported
+prefer_smb3 = true
+# When true, refuse connections that do not negotiate SMB encryption
+# instead of silently downgrading.
+require_encryption = true
+
+[ui]
+# Disable ANSI color output (also honors NO_COLOR environment variable)
+no_color = false
