@@ -45,3 +45,17 @@ sample_chunk_kb = 128
 max_sampled_files = 48
 # Prefer LZ4 when compression speed matters and Zstd isn't dramatically smaller
 prefer_lz4_ratio_margin_percent = 3.0
+
+[transfer]
+# Independent chunk size in MB (initial candidates: 4, 8, 16; valid range 1..=64)
+chunk_size_mb = 8
+# Number of parallel compression worker tasks (0 = auto based on CPU cores)
+compression_workers = 0
+# Number of concurrent independent chunk writes to SMB storage
+transfer_concurrency = 4
+# Hard bound on in-flight raw chunk buffers held in memory
+max_buffer_chunks = 8
+# Read back every written chunk and verify its BLAKE3 digest
+verify_written_chunks = true
+# Retry count for transient chunk write/verify errors
+max_chunk_retries = 3

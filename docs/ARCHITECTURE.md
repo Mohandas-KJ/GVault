@@ -1,4 +1,4 @@
-# GVault Architecture (Phases 1 & 2 Implemented)
+# GVault Architecture (Phases 1–3 Implemented)
 
 GVault is a **client-only** Rust utility that connects to existing Windows SMB or Samba shares with zero server-side software required.
 
@@ -26,7 +26,19 @@ GVault is a **client-only** Rust utility that connects to existing Windows SMB o
 | `src/compression/estimator.rs` | Stratified multi-file, multi-offset sampling estimator with magic-byte detection and CPU throughput measurement |
 | `src/scanner/analyzer.rs` | CPU-vs-network recommendation engine producing `TransferPlan`; auto-skips compression menu when Direct Transfer is optimal |
 
-## Game Integrity Guarantees (Phase 2)
+## Phase 3 Modules
+
+| Module | Responsibility |
+|---|---|
+| `src/utils/hashing.rs` | Streaming BLAKE3 hashing and constant-time verification for chunks and whole files |
+| `src/package/chunk.rs` | Canonical `chunk_NNNNNN` naming, traversal-safe validation, and `ChunkRecord` / `FileChunkSlice` schemas |
+| `src/package/manifest.rs` | `.valv/` package layout and strictly validated `manifest.json` (rejects traversal, duplicate IDs, slice overflows, and unverified manifests) |
+| `src/transfer/checkpoint.rs` | Atomic `checkpoint.json` persistence with `SourceFingerprint` compatibility check and on-disk BLAKE3 resume validation |
+| `src/transfer/receiver.rs` | Atomic sibling-temp → `fsync` → rename chunk writer with optional read-back BLAKE3 verification, retries, full-package verify, and same-directory `.partial/` → `.valv/` rename |
+| `src/transfer/sender.rs` | Read-only streaming file reader packing files into bounded raw chunks while computing single-pass per-file BLAKE3 and catching mid-transfer file size changes |
+| `src/transfer/pipeline.rs` | 3-stage bounded-memory concurrent pipeline (`reader -> compressor pool -> SMB writer`) with clean `Ctrl+C` pause/resume |
+
+## Game Integrity Guarantees (Phases 2 & 3)
 
 - Source directories are opened strictly read-only — never modified, moved, truncated, or deleted.
 - Symlinks and Windows NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) are recorded without recursing into loops or external directories.

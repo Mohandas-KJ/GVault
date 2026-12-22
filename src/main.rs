@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use gvault::cli::menu::{run_phase1, run_phase2, RunOptions};
+use gvault::cli::menu::{run_phase1, run_phase2, run_phase3, RunOptions};
 use gvault::cli::Theme;
 use gvault::config::Config;
 use gvault::{APP_NAME, VERSION};
@@ -33,9 +33,13 @@ struct Args {
     #[arg(long)]
     reset: bool,
 
-    /// Run Phase 2 (read-only enumeration & compression analysis) directly on a local directory
+    /// Run Phase 2 (and optional Phase 3 with `--dest`) directly on a local directory
     #[arg(long, value_name = "DIR")]
     analyze: Option<PathBuf>,
+
+    /// Destination vault directory for standalone Phase 2+3 testing (local folder or SMB path)
+    #[arg(long, value_name = "VAULT_DIR")]
+    dest: Option<PathBuf>,
 
     /// Game or project display name (used with Phase 2 / `--analyze`)
     #[arg(long, value_name = "NAME")]
@@ -66,7 +70,7 @@ async fn main() {
 
     let mut theme = Theme::detect(args.no_color);
 
-    // Standalone Phase 2 mode: scan and analyze a local game directory without SMB setup
+    // Standalone Phase 2 (and optional Phase 3 when `--dest` is provided)
     if let Some(dir) = args.analyze {
         let config = Config::load().map(|(c, _)| c).unwrap_or_default();
         if config.ui.no_color {
@@ -76,9 +80,20 @@ async fn main() {
             eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
             std::process::exit(1);
         }
-        if let Err(err) = run_phase2(theme, &config, args.game, Some(dir)).await {
-            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
-            std::process::exit(1);
+        match run_phase2(theme, &config, args.game, Some(dir)).await {
+            Ok(Some(plan)) => {
+                if let Some(dest) = args.dest {
+                    if let Err(err) = run_phase3(theme, &config, &dest, None, &plan).await {
+                        eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -91,12 +106,28 @@ async fn main() {
     };
 
     match run_phase1(theme, opts).await {
-        Ok(Some(ready)) => {
-            if let Err(err) = run_phase2(theme, &ready.config, args.game, None).await {
+        Ok(Some(ready)) => match run_phase2(theme, &ready.config, args.game, None).await {
+            Ok(Some(plan)) => {
+                let vault_root = PathBuf::from(&ready.vault.unc_path);
+                if let Err(err) = run_phase3(
+                    theme,
+                    &ready.config,
+                    &vault_root,
+                    Some(ready.vault.vault_uuid),
+                    &plan,
+                )
+                .await
+                {
+                    eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+                    std::process::exit(1);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
                 eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
                 std::process::exit(1);
             }
-        }
+        },
         Ok(None) => {}
         Err(err) => {
             eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);

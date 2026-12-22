@@ -173,3 +173,121 @@ fn truncate(s: &str, max_chars: usize) -> String {
         collected
     }
 }
+
+/// Live terminal progress display for Phase 3 streaming transfers.
+pub struct TransferDisplay {
+    theme: Theme,
+    interactive_tty: bool,
+    last_render: std::time::Instant,
+    line_visible: bool,
+}
+
+impl TransferDisplay {
+    pub fn new(theme: Theme, interactive_tty: bool) -> Self {
+        Self {
+            theme,
+            interactive_tty,
+            last_render: std::time::Instant::now() - Duration::from_secs(10),
+            line_visible: false,
+        }
+    }
+
+    pub fn update_progress(
+        &mut self,
+        completed_chunks: u64,
+        total_chunks: u64,
+        resumed_chunks: u64,
+        raw_bytes_done: u64,
+        stored_bytes_done: u64,
+        total_raw_bytes: u64,
+        elapsed: Duration,
+    ) {
+        if !self.interactive_tty {
+            return;
+        }
+        let is_done = completed_chunks >= total_chunks;
+        if !is_done && self.last_render.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last_render = std::time::Instant::now();
+
+        let pct = if total_raw_bytes > 0 {
+            (raw_bytes_done as f64 / total_raw_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let bar = render_progress_bar(raw_bytes_done, total_raw_bytes.max(1), 20);
+        let speed_mbps = if elapsed.as_secs_f64() > 0.05 {
+            (raw_bytes_done as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let eta = if speed_mbps > 0.1 && total_raw_bytes > raw_bytes_done {
+            let rem_mb = (total_raw_bytes - raw_bytes_done) as f64 / (1024.0 * 1024.0);
+            format_eta(Duration::from_secs_f64(rem_mb / speed_mbps))
+        } else {
+            "--".to_string()
+        };
+        let resumed_note = if resumed_chunks > 0 {
+            format!(" ({} resumed)", resumed_chunks)
+        } else {
+            String::new()
+        };
+
+        let mut out = io::stdout();
+        let _ = write!(
+            out,
+            "\r  {} {:>5.1}% | {}/{} | {:.1} MB/s | ETA {} | {}/{} chunks{}",
+            self.theme.paint(&bar, Theme::PRIMARY, false),
+            pct,
+            crate::scanner::analyzer::format_bytes(raw_bytes_done),
+            crate::scanner::analyzer::format_bytes(total_raw_bytes),
+            speed_mbps,
+            eta,
+            completed_chunks,
+            total_chunks,
+            self.theme.dim(&resumed_note),
+        );
+        let _ = stored_bytes_done;
+        let _ = execute!(out, Clear(ClearType::UntilNewLine));
+        let _ = out.flush();
+        self.line_visible = true;
+    }
+
+    pub fn update_verifying(&mut self, verified: usize, total: usize) {
+        if !self.interactive_tty {
+            return;
+        }
+        let mut out = io::stdout();
+        let _ = write!(
+            out,
+            "\r  {} Verifying package integrity: {}/{} chunks...",
+            self.theme.badge_info(),
+            verified,
+            total
+        );
+        let _ = execute!(out, Clear(ClearType::UntilNewLine));
+        let _ = out.flush();
+        self.line_visible = true;
+    }
+
+    pub fn clear(&mut self) {
+        if self.line_visible {
+            let mut out = io::stdout();
+            let _ = execute!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine));
+            let _ = out.flush();
+            self.line_visible = false;
+        }
+    }
+}
+
+fn format_eta(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
+}

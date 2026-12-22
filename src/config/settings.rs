@@ -18,6 +18,7 @@ pub struct Config {
     pub discovery: DiscoveryConfig,
     pub security: SecurityConfig,
     pub compression: CompressionConfig,
+    pub transfer: TransferConfig,
     pub ui: UiConfig,
     pub vault: Option<SavedVault>,
 }
@@ -28,6 +29,7 @@ impl Default for Config {
             discovery: DiscoveryConfig::default(),
             security: SecurityConfig::default(),
             compression: CompressionConfig::default(),
+            transfer: TransferConfig::default(),
             ui: UiConfig::default(),
             vault: None,
         }
@@ -122,6 +124,59 @@ impl Default for CompressionConfig {
             sample_chunk_kb: 128,
             max_sampled_files: 48,
             prefer_lz4_ratio_margin_percent: 3.0,
+        }
+    }
+}
+
+/// Streaming transfer engine configuration (Phase 3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferConfig {
+    /// Independent chunk size in MB (PLAN.md candidates: 4, 8, 16; clamped 1..=64).
+    pub chunk_size_mb: u64,
+    /// Parallel compression workers (0 = auto-detect from CPU cores).
+    pub compression_workers: usize,
+    /// Parallel independent chunk writes over SMB.
+    pub transfer_concurrency: usize,
+    /// Bounded raw chunk buffer count (limits peak memory usage).
+    pub max_buffer_chunks: usize,
+    /// Re-read and BLAKE3-verify every chunk immediately after writing to SMB storage.
+    pub verify_written_chunks: bool,
+    /// Maximum retries per chunk on transient I/O or verification failures.
+    pub max_chunk_retries: u32,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size_mb: 8,
+            compression_workers: 0,
+            transfer_concurrency: 4,
+            max_buffer_chunks: 8,
+            verify_written_chunks: true,
+            max_chunk_retries: 3,
+        }
+    }
+}
+
+impl TransferConfig {
+    /// Safe chunk size in bytes (clamped to `1 MB ..= 64 MB`).
+    pub fn chunk_size_bytes(&self) -> u64 {
+        self.chunk_size_mb.clamp(1, 64) * 1024 * 1024
+    }
+
+    /// Resolve worker thread count (auto reserves 1 core on >= 4-core machines).
+    pub fn effective_compression_workers(&self) -> usize {
+        if self.compression_workers > 0 {
+            return self.compression_workers;
+        }
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        if cores >= 4 {
+            (cores - 1).min(8)
+        } else {
+            cores.max(1)
         }
     }
 }

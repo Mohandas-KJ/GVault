@@ -14,7 +14,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::cli::progress::DiscoveryDisplay;
+use crate::cli::progress::{DiscoveryDisplay, TransferDisplay};
 use crate::cli::Theme;
 use crate::compression::CompressionAlgorithm;
 use crate::config::{Config, SavedVault};
@@ -29,6 +29,10 @@ use crate::discovery::scanner::{run_discovery, DiscoveryCancel};
 use crate::discovery::{DiscoveredServer, DiscoveryEvent, DiscoverySource};
 use crate::scanner::analyzer::{analyze_directory, format_bytes, Phase2Analysis, TransferPlan};
 use crate::scanner::enumerator::sanitize_package_name;
+use crate::transfer::pipeline::{
+    execute_transfer, inspect_existing_package, ExistingPackageState, TransferCancel,
+    TransferEvent, TransferResult,
+};
 use crate::utils::filesystem::normalize_vault_path;
 use crate::vault::marker::{create_marker, verify_marker, MarkerCheckResult, VaultMarker};
 use crate::VERSION;
@@ -1405,6 +1409,266 @@ fn print_transfer_plan_summary(theme: Theme, plan: &TransferPlan) {
         theme.badge_ok()
     );
     println!();
+}
+
+/// Interactive Phase 3 streaming transfer workflow.
+///
+/// Streams the game directory into `<vault_root>/<package>.valv.partial/`,
+/// verifies every chunk with BLAKE3, persists checkpoints for safe resume,
+/// verifies the complete package, and atomically renames to `<package>.valv/`.
+pub async fn run_phase3(
+    theme: Theme,
+    config: &Config,
+    vault_root: &Path,
+    vault_uuid: Option<uuid::Uuid>,
+    plan: &TransferPlan,
+) -> Result<Option<TransferResult>> {
+    println!();
+    print!("{}", theme.section_header("PHASE 3 — STREAMING TRANSFER"));
+
+    let target_display = vault_root.join(format!("{}.valv", plan.package_name));
+    let mut resume_cp = None;
+    let mut discard_partial = false;
+
+    match inspect_existing_package(vault_root, plan, &config.transfer) {
+        ExistingPackageState::None => {}
+        ExistingPackageState::CompletedExists(path) => {
+            println!(
+                "  {} Package already exists at '{}'.",
+                theme.badge_err(),
+                path.display()
+            );
+            println!(
+                "{}",
+                theme.dim("    GVault refuses to silently overwrite an existing completed package.")
+            );
+            return Ok(None);
+        }
+        ExistingPackageState::PartialCompatible(cp) => {
+            println!(
+                "  {} Interrupted transfer detected with {} verified chunk(s) on disk.",
+                theme.badge_info(),
+                cp.completed_chunks.len()
+            );
+            println!(
+                "  {} Resume from verified chunks",
+                theme.paint("[1]", Theme::ACCENT, true)
+            );
+            println!(
+                "  {} Discard partial & start fresh",
+                theme.paint("[2]", Theme::ACCENT, true)
+            );
+            println!(
+                "  {} Cancel",
+                theme.paint("[3]", Theme::MUTED, false)
+            );
+            println!();
+            match prompt_line(theme, "Select > ")?.trim() {
+                "" | "1" => {
+                    resume_cp = Some(cp);
+                }
+                "2" => {
+                    discard_partial = true;
+                }
+                _ => {
+                    println!("  {} Cancelled; partial transfer left untouched.", theme.badge_info());
+                    return Ok(None);
+                }
+            }
+        }
+        ExistingPackageState::PartialIncompatible(reason) => {
+            println!(
+                "  {} Existing '.partial/' folder cannot be resumed: {}",
+                theme.badge_warn(),
+                reason
+            );
+            if !confirm_default_no(theme, "Discard incompatible partial folder and start fresh?")? {
+                println!("  {} Cancelled; partial transfer left untouched.", theme.badge_info());
+                return Ok(None);
+            }
+            discard_partial = true;
+        }
+    }
+
+    println!(
+        "  {} {} -> {}",
+        theme.dim("Target       :"),
+        theme.paint(&plan.game_name, Theme::HIGHLIGHT, true),
+        theme.paint(&target_display.display().to_string(), Theme::ACCENT, true)
+    );
+    println!(
+        "  {} {} chunks of {} MB  |  {} compression workers  |  {} parallel writes  |  verify: {}",
+        theme.dim("Pipeline     :"),
+        crate::transfer::sender::expected_chunk_count(
+            plan.snapshot.total_bytes,
+            config.transfer.chunk_size_bytes()
+        ),
+        config.transfer.chunk_size_mb.clamp(1, 64),
+        config.transfer.effective_compression_workers(),
+        config.transfer.transfer_concurrency.max(1),
+        if config.transfer.verify_written_chunks { "BLAKE3" } else { "off" }
+    );
+    println!(
+        "{}",
+        theme.dim("  Tip: Press Ctrl+C anytime to pause cleanly — verified chunks are saved for resume.")
+    );
+    println!();
+
+    if !confirm_default_yes(theme, "Start streaming transfer now?")? {
+        return Ok(None);
+    }
+
+    let cancel = TransferCancel::new();
+    let ctrl_c_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_cancel.cancel();
+        }
+    });
+
+    let interactive_tty = io::stdout().is_terminal();
+    let display = std::sync::Arc::new(std::sync::Mutex::new(TransferDisplay::new(
+        theme,
+        interactive_tty,
+    )));
+    let display_cb = display.clone();
+
+    let result = execute_transfer(
+        vault_root,
+        vault_uuid,
+        plan,
+        &config.transfer,
+        resume_cp,
+        discard_partial,
+        cancel,
+        move |event| {
+            let Ok(mut d) = display_cb.lock() else {
+                return;
+            };
+            match event {
+                TransferEvent::Started { .. } => {}
+                TransferEvent::ChunkProgress {
+                    completed_chunks,
+                    total_chunks,
+                    resumed_chunks,
+                    raw_bytes_done,
+                    stored_bytes_done,
+                    total_raw_bytes,
+                    elapsed,
+                } => d.update_progress(
+                    completed_chunks,
+                    total_chunks,
+                    resumed_chunks,
+                    raw_bytes_done,
+                    stored_bytes_done,
+                    total_raw_bytes,
+                    elapsed,
+                ),
+                TransferEvent::Verifying { verified, total } => {
+                    d.update_verifying(verified, total);
+                }
+                TransferEvent::Finalizing => {
+                    d.clear();
+                }
+            }
+        },
+    )
+    .await;
+
+    signal_task.abort();
+    if let Ok(mut d) = display.lock() {
+        d.clear();
+    }
+
+    match result? {
+        ref res @ TransferResult::Completed {
+            ref package_dir,
+            package_uuid,
+            total_files,
+            total_chunks,
+            resumed_chunks,
+            total_raw_bytes,
+            total_stored_bytes,
+            elapsed,
+        } => {
+            let saved_bytes = total_raw_bytes.saturating_sub(total_stored_bytes);
+            let saved_pct = if total_raw_bytes > 0 {
+                (saved_bytes as f64 / total_raw_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            let avg_mbps = if elapsed.as_secs_f64() > 0.01 {
+                (total_raw_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+
+            println!();
+            print!("{}", theme.section_header("TRANSFER VERIFIED & FINALIZED"));
+            println!(
+                "  {} {}",
+                theme.dim("Package Path :"),
+                theme.paint(&package_dir.display().to_string(), Theme::PRIMARY, true)
+            );
+            println!("  {} {}", theme.dim("Package UUID :"), package_uuid);
+            println!(
+                "  {} {} file(s) across {} verified chunk(s){}",
+                theme.dim("Stored       :"),
+                total_files,
+                total_chunks,
+                if resumed_chunks > 0 {
+                    format!(" ({} resumed)", resumed_chunks)
+                } else {
+                    String::new()
+                }
+            );
+            println!(
+                "  {} {} -> {} (saved {}, {:.1}%)",
+                theme.dim("Size         :"),
+                format_bytes(total_raw_bytes),
+                theme.paint(&format_bytes(total_stored_bytes), Theme::HIGHLIGHT, true),
+                format_bytes(saved_bytes),
+                saved_pct
+            );
+            println!(
+                "  {} {:.2}s (avg {:.1} MB/s)",
+                theme.dim("Elapsed      :"),
+                elapsed.as_secs_f32(),
+                avg_mbps
+            );
+            println!("{}", theme.divider());
+            println!(
+                "  {} Integrity verified (BLAKE3). Original source directory was NOT modified or deleted.",
+                theme.badge_ok()
+            );
+            println!();
+            Ok(Some(res.clone()))
+        }
+        ref res @ TransferResult::Cancelled {
+            ref partial_dir,
+            saved_chunks,
+            total_chunks,
+        } => {
+            println!();
+            println!(
+                "  {} Transfer paused safely ({}/{} verified chunks saved).",
+                theme.badge_warn(),
+                saved_chunks,
+                total_chunks
+            );
+            println!(
+                "  {} Partial staging kept at: {}",
+                theme.dim("Checkpoint   :"),
+                partial_dir.display()
+            );
+            println!(
+                "{}",
+                theme.dim("    Re-run GVault with the same game & destination to resume cleanly.")
+            );
+            println!();
+            Ok(Some(res.clone()))
+        }
+    }
 }
 
 fn prompt_line(theme: Theme, label: &str) -> Result<String> {
