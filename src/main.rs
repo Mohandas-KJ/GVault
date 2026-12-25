@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use gvault::cli::menu::{run_phase1, run_phase2, run_phase3, RunOptions};
+use gvault::cli::menu::{
+    run_phase1, run_phase2, run_phase3, run_phase4_library, run_phase4_restore,
+    run_phase4_verify, run_vault_action_menu, RunOptions,
+};
 use gvault::cli::Theme;
 use gvault::config::Config;
 use gvault::{APP_NAME, VERSION};
@@ -37,8 +40,20 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     analyze: Option<PathBuf>,
 
-    /// Destination vault directory for standalone Phase 2+3 testing (local folder or SMB path)
+    /// Browse an existing vault library (local folder or SMB path)
     #[arg(long, value_name = "VAULT_DIR")]
+    library: Option<PathBuf>,
+
+    /// Restore a finalized `.valv/` package directory (requires `--dest`)
+    #[arg(long, value_name = "PACKAGE_DIR")]
+    restore: Option<PathBuf>,
+
+    /// Run a read-only deep BLAKE3 + decompression audit on a `.valv/` package
+    #[arg(long, value_name = "PACKAGE_DIR")]
+    verify: Option<PathBuf>,
+
+    /// Destination folder for `--analyze` (vault root) or `--restore` (output directory)
+    #[arg(long, value_name = "DIR")]
     dest: Option<PathBuf>,
 
     /// Game or project display name (used with Phase 2 / `--analyze`)
@@ -69,13 +84,59 @@ async fn main() {
         .try_init();
 
     let mut theme = Theme::detect(args.no_color);
+    let config = Config::load().map(|(c, _)| c).unwrap_or_default();
+    if config.ui.no_color {
+        theme.color_enabled = false;
+    }
+
+    // Standalone read-only deep verify
+    if let Some(pkg) = args.verify {
+        if let Err(err) = theme.print_banner(VERSION) {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        if let Err(err) = run_phase4_verify(theme, &pkg).await {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Standalone restore
+    if let Some(pkg) = args.restore {
+        let Some(dest) = args.dest else {
+            eprintln!(
+                "{} `--restore` requires `--dest <OUTPUT_DIR>`",
+                theme.badge_err()
+            );
+            std::process::exit(1);
+        };
+        if let Err(err) = theme.print_banner(VERSION) {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        if let Err(err) = run_phase4_restore(theme, &pkg, &dest).await {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Standalone vault library browser
+    if let Some(vault_dir) = args.library {
+        if let Err(err) = theme.print_banner(VERSION) {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        if let Err(err) = run_phase4_library(theme, &vault_dir).await {
+            eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Standalone Phase 2 (and optional Phase 3 when `--dest` is provided)
     if let Some(dir) = args.analyze {
-        let config = Config::load().map(|(c, _)| c).unwrap_or_default();
-        if config.ui.no_color {
-            theme.color_enabled = false;
-        }
         if let Err(err) = theme.print_banner(VERSION) {
             eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
             std::process::exit(1);
@@ -106,28 +167,12 @@ async fn main() {
     };
 
     match run_phase1(theme, opts).await {
-        Ok(Some(ready)) => match run_phase2(theme, &ready.config, args.game, None).await {
-            Ok(Some(plan)) => {
-                let vault_root = PathBuf::from(&ready.vault.unc_path);
-                if let Err(err) = run_phase3(
-                    theme,
-                    &ready.config,
-                    &vault_root,
-                    Some(ready.vault.vault_uuid),
-                    &plan,
-                )
-                .await
-                {
-                    eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
-                    std::process::exit(1);
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
+        Ok(Some(ready)) => {
+            if let Err(err) = run_vault_action_menu(theme, &ready, args.game).await {
                 eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
                 std::process::exit(1);
             }
-        },
+        }
         Ok(None) => {}
         Err(err) => {
             eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);

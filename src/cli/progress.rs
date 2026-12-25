@@ -291,3 +291,107 @@ fn format_eta(d: Duration) -> String {
         format!("{}s", secs)
     }
 }
+
+/// Live terminal progress display for Phase 4 restoration and deep verification.
+pub struct RestoreDisplay {
+    theme: Theme,
+    interactive_tty: bool,
+    last_render: std::time::Instant,
+    line_visible: bool,
+}
+
+impl RestoreDisplay {
+    pub fn new(theme: Theme, interactive_tty: bool) -> Self {
+        Self {
+            theme,
+            interactive_tty,
+            last_render: std::time::Instant::now() - Duration::from_secs(10),
+            line_visible: false,
+        }
+    }
+
+    pub fn update_chunks(
+        &mut self,
+        completed_chunks: usize,
+        total_chunks: usize,
+        raw_bytes_done: u64,
+        total_raw_bytes: u64,
+        elapsed: Duration,
+    ) {
+        if !self.interactive_tty {
+            return;
+        }
+        let done = completed_chunks >= total_chunks;
+        if !done && self.last_render.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last_render = std::time::Instant::now();
+
+        let pct = if total_raw_bytes > 0 {
+            (raw_bytes_done as f64 / total_raw_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let bar = render_progress_bar(raw_bytes_done, total_raw_bytes.max(1), 20);
+        let speed_mbps = if elapsed.as_secs_f64() > 0.05 {
+            (raw_bytes_done as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let eta = if speed_mbps > 0.1 && total_raw_bytes > raw_bytes_done {
+            let rem_mb = (total_raw_bytes - raw_bytes_done) as f64 / (1024.0 * 1024.0);
+            format_eta(Duration::from_secs_f64(rem_mb / speed_mbps))
+        } else {
+            "--".to_string()
+        };
+
+        let mut out = io::stdout();
+        let _ = write!(
+            out,
+            "\r  {} {:>5.1}% | {}/{} | {:.1} MB/s | ETA {} | {}/{} chunks",
+            self.theme.paint(&bar, Theme::ACCENT, false),
+            pct,
+            crate::scanner::analyzer::format_bytes(raw_bytes_done),
+            crate::scanner::analyzer::format_bytes(total_raw_bytes),
+            speed_mbps,
+            eta,
+            completed_chunks,
+            total_chunks,
+        );
+        let _ = execute!(out, Clear(ClearType::UntilNewLine));
+        let _ = out.flush();
+        self.line_visible = true;
+    }
+
+    pub fn update_verifying_files(&mut self, verified: usize, total: usize) {
+        if !self.interactive_tty {
+            return;
+        }
+        let done = verified >= total;
+        if !done && self.last_render.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last_render = std::time::Instant::now();
+
+        let mut out = io::stdout();
+        let _ = write!(
+            out,
+            "\r  {} Verifying restored files (BLAKE3): {}/{}...",
+            self.theme.badge_info(),
+            verified,
+            total
+        );
+        let _ = execute!(out, Clear(ClearType::UntilNewLine));
+        let _ = out.flush();
+        self.line_visible = true;
+    }
+
+    pub fn clear(&mut self) {
+        if self.line_visible {
+            let mut out = io::stdout();
+            let _ = execute!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine));
+            let _ = out.flush();
+            self.line_visible = false;
+        }
+    }
+}

@@ -14,7 +14,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::cli::progress::{DiscoveryDisplay, TransferDisplay};
+use crate::cli::progress::{DiscoveryDisplay, RestoreDisplay, TransferDisplay};
 use crate::cli::Theme;
 use crate::compression::CompressionAlgorithm;
 use crate::config::{Config, SavedVault};
@@ -27,6 +27,9 @@ use crate::connection::smb::{
 };
 use crate::discovery::scanner::{run_discovery, DiscoveryCancel};
 use crate::discovery::{DiscoveredServer, DiscoveryEvent, DiscoverySource};
+use crate::package::restore::{
+    restore_package, verify_package_deep, RestoreCancel, RestoreEvent,
+};
 use crate::scanner::analyzer::{analyze_directory, format_bytes, Phase2Analysis, TransferPlan};
 use crate::scanner::enumerator::sanitize_package_name;
 use crate::transfer::pipeline::{
@@ -34,6 +37,7 @@ use crate::transfer::pipeline::{
     TransferEvent, TransferResult,
 };
 use crate::utils::filesystem::normalize_vault_path;
+use crate::vault::library::{scan_vault_library, LibraryEntry, LibraryStatus};
 use crate::vault::marker::{create_marker, verify_marker, MarkerCheckResult, VaultMarker};
 use crate::VERSION;
 
@@ -1669,6 +1673,454 @@ pub async fn run_phase3(
             Ok(Some(res.clone()))
         }
     }
+}
+
+/// Action menu displayed after Phase 1 establishes a verified vault connection.
+pub async fn run_vault_action_menu(
+    theme: Theme,
+    ready: &ReadyVault,
+    preset_game: Option<String>,
+) -> Result<()> {
+    let vault_root = std::path::PathBuf::from(&ready.vault.unc_path);
+
+    loop {
+        println!();
+        print!("{}", theme.section_header("VAULT ACTIONS"));
+        println!(
+            "  {} Transfer a game / directory to Vault",
+            theme.paint("[1]", Theme::ACCENT, true)
+        );
+        println!(
+            "  {} Browse Vault Library & Restore / Verify",
+            theme.paint("[2]", Theme::ACCENT, true)
+        );
+        println!(
+            "  {} Quit",
+            theme.paint("[q]", Theme::MUTED, false)
+        );
+        println!();
+
+        let choice = prompt_line(theme, "Select > ")?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "1" => {
+                if let Some(plan) =
+                    run_phase2(theme, &ready.config, preset_game.clone(), None).await?
+                {
+                    let _ = run_phase3(
+                        theme,
+                        &ready.config,
+                        &vault_root,
+                        Some(ready.vault.vault_uuid),
+                        &plan,
+                    )
+                    .await?;
+                }
+            }
+            "2" => {
+                run_phase4_library(theme, &vault_root).await?;
+            }
+            "q" | "quit" | "exit" => return Ok(()),
+            _ => println!("  {} Enter 1, 2, or q.", theme.badge_warn()),
+        }
+    }
+}
+
+/// Interactive Phase 4 Vault Library browser with restore and deep integrity verify.
+pub async fn run_phase4_library(theme: Theme, vault_root: &Path) -> Result<()> {
+    loop {
+        println!();
+        print!("{}", theme.section_header("VAULT LIBRARY"));
+        println!(
+            "  {} {}",
+            theme.dim("Vault:"),
+            theme.paint(&vault_root.display().to_string(), Theme::HIGHLIGHT, true)
+        );
+        println!();
+
+        let entries = scan_vault_library(vault_root);
+        if entries.is_empty() {
+            println!(
+                "  {} No packages found in this vault yet.",
+                theme.badge_info()
+            );
+            return Ok(());
+        }
+
+        let border = "+-----+----------------------+------------+------------+--------------+------------+------------------+";
+        println!("  {}", theme.paint(border, Theme::BEVEL, false));
+        println!(
+            "  {} {:>3} {} {:<20} {} {:>10} {} {:>10} {} {:<12} {} {:<10} {} {:<16} {}",
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("#", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Package", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Original", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Stored", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Compression", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Created", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("Status", Theme::ACCENT, true),
+            theme.paint("|", Theme::BEVEL, false),
+        );
+        println!("  {}", theme.paint(border, Theme::BEVEL, false));
+
+        for (i, entry) in entries.iter().enumerate() {
+            let name = truncate_col(&entry.display_name, 20);
+            let orig = if entry.original_bytes > 0 {
+                format_bytes(entry.original_bytes)
+            } else {
+                "-".to_string()
+            };
+            let stored = if entry.stored_bytes > 0 {
+                format_bytes(entry.stored_bytes)
+            } else {
+                "-".to_string()
+            };
+            let algo = entry
+                .algorithm
+                .map(|a| a.display_name().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let created = entry
+                .created_at
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let status_raw = truncate_col(&entry.status.label(), 16);
+            let status_color = match entry.status {
+                LibraryStatus::Verified => Theme::SUCCESS,
+                LibraryStatus::IncompletePartial { .. } => Theme::WARNING,
+                LibraryStatus::MissingChunks { .. } | LibraryStatus::InvalidManifest(_) => {
+                    Theme::ERROR
+                }
+            };
+
+            println!(
+                "  {} {:>3} {} {:<20} {} {:>10} {} {:>10} {} {:<12} {} {:<10} {} {}{} {}",
+                theme.paint("|", Theme::BEVEL, false),
+                i + 1,
+                theme.paint("|", Theme::BEVEL, false),
+                name,
+                theme.paint("|", Theme::BEVEL, false),
+                orig,
+                theme.paint("|", Theme::BEVEL, false),
+                stored,
+                theme.paint("|", Theme::BEVEL, false),
+                truncate_col(&algo, 12),
+                theme.paint("|", Theme::BEVEL, false),
+                created,
+                theme.paint("|", Theme::BEVEL, false),
+                theme.paint(&format!("{:<16}", status_raw), status_color, false),
+                "",
+                theme.paint("|", Theme::BEVEL, false),
+            );
+        }
+        println!("  {}", theme.paint(border, Theme::BEVEL, false));
+        println!();
+        println!("  {} Refresh library", theme.paint("[r]", Theme::ACCENT, false));
+        println!("  {} Back", theme.paint("[b]", Theme::MUTED, false));
+        println!();
+
+        let input = prompt_line(theme, "Select package # > ")?;
+        let trimmed = input.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "r" => continue,
+            "b" | "q" | "back" | "quit" | "" => return Ok(()),
+            _ => {
+                if let Ok(num) = trimmed.parse::<usize>() {
+                    if num >= 1 && num <= entries.len() {
+                        handle_library_entry(theme, &entries[num - 1]).await?;
+                        continue;
+                    }
+                }
+                println!(
+                    "  {} Enter 1-{}, 'r', or 'b'.",
+                    theme.badge_warn(),
+                    entries.len()
+                );
+            }
+        }
+    }
+}
+
+async fn handle_library_entry(theme: Theme, entry: &LibraryEntry) -> Result<()> {
+    println!();
+    println!(
+        "  {} {} {}",
+        theme.badge_info(),
+        theme.paint(&entry.display_name, Theme::HIGHLIGHT, true),
+        theme.dim(&format!("({})", entry.package_folder_name))
+    );
+
+    match &entry.status {
+        LibraryStatus::IncompletePartial { saved_chunks } => {
+            println!(
+                "  {} Incomplete transfer ({} saved chunks). Resume it via Transfer (Phase 3) before restoring.",
+                theme.badge_warn(),
+                saved_chunks
+            );
+            return Ok(());
+        }
+        LibraryStatus::InvalidManifest(reason) => {
+            println!(
+                "  {} Invalid manifest: {}",
+                theme.badge_err(),
+                reason
+            );
+            return Ok(());
+        }
+        LibraryStatus::MissingChunks {
+            missing_or_mismatch,
+            total,
+        } => {
+            println!(
+                "  {} Package is damaged ({}/{} chunk(s) missing or wrong size).",
+                theme.badge_err(),
+                missing_or_mismatch,
+                total
+            );
+        }
+        LibraryStatus::Verified => {}
+    }
+
+    if entry.original_bytes > 0 && entry.stored_bytes > 0 {
+        println!(
+            "  {} {} -> {} (saved {:.1}%) across {} file(s), {} chunk(s)",
+            theme.dim("Summary :"),
+            format_bytes(entry.original_bytes),
+            format_bytes(entry.stored_bytes),
+            entry.savings_percent(),
+            entry.file_count,
+            entry.chunk_count
+        );
+    }
+
+    println!();
+    if entry.status.is_restorable() {
+        println!("  {} Restore package to local directory", theme.paint("[1]", Theme::ACCENT, true));
+    }
+    println!("  {} Deep verify integrity (read-only BLAKE3 + decompress)", theme.paint("[2]", Theme::ACCENT, true));
+    println!("  {} Back", theme.paint("[b]", Theme::MUTED, false));
+    println!();
+
+    match prompt_line(theme, "Select > ")?.trim().to_ascii_lowercase().as_str() {
+        "1" if entry.status.is_restorable() => {
+            let dest = loop {
+                let raw = prompt_line(theme, "Enter Restore Destination > ")?;
+                let trimmed = raw.trim().trim_matches('"');
+                if trimmed.eq_ignore_ascii_case("q") || trimmed.is_empty() {
+                    return Ok(());
+                }
+                break std::path::PathBuf::from(trimmed);
+            };
+            run_phase4_restore(theme, &entry.package_dir, &dest).await
+        }
+        "2" => run_phase4_verify(theme, &entry.package_dir).await,
+        _ => Ok(()),
+    }
+}
+
+/// Interactive Phase 4 restoration pipeline with destination safety prompt and live progress.
+pub async fn run_phase4_restore(
+    theme: Theme,
+    package_dir: &Path,
+    dest_dir: &Path,
+) -> Result<()> {
+    println!();
+    print!("{}", theme.section_header("PHASE 4 — RESTORE PACKAGE"));
+    println!(
+        "  {} {}",
+        theme.dim("Package     :"),
+        theme.paint(&package_dir.display().to_string(), Theme::ACCENT, true)
+    );
+    println!(
+        "  {} {}",
+        theme.dim("Destination :"),
+        theme.paint(&dest_dir.display().to_string(), Theme::HIGHLIGHT, true)
+    );
+
+    // Guard against accidentally overwriting an existing non-empty folder
+    if dest_dir.exists() {
+        let non_empty = std::fs::read_dir(dest_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+        if non_empty {
+            println!();
+            println!(
+                "  {} Destination folder already exists and is NOT empty!",
+                theme.badge_warn()
+            );
+            if !confirm_default_no(theme, "Restore into this non-empty folder anyway?")? {
+                println!("  {} Restore cancelled.", theme.badge_info());
+                return Ok(());
+            }
+        }
+    }
+
+    let cancel = RestoreCancel::new();
+    let ctrl_c_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_cancel.cancel();
+        }
+    });
+
+    let interactive_tty = io::stdout().is_terminal();
+    let display = std::sync::Arc::new(std::sync::Mutex::new(RestoreDisplay::new(
+        theme,
+        interactive_tty,
+    )));
+    let display_cb = display.clone();
+
+    let pkg_owned = package_dir.to_path_buf();
+    let dest_owned = dest_dir.to_path_buf();
+    let cancel_worker = cancel.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        restore_package(&pkg_owned, &dest_owned, &cancel_worker, move |event| {
+            let Ok(mut d) = display_cb.lock() else {
+                return;
+            };
+            match event {
+                RestoreEvent::Started { .. } => {}
+                RestoreEvent::ChunkProgress {
+                    completed_chunks,
+                    total_chunks,
+                    raw_bytes_done,
+                    total_raw_bytes,
+                    elapsed,
+                } => d.update_chunks(
+                    completed_chunks,
+                    total_chunks,
+                    raw_bytes_done,
+                    total_raw_bytes,
+                    elapsed,
+                ),
+                RestoreEvent::VerifyingFiles { verified, total } => {
+                    d.update_verifying_files(verified, total);
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("restore task panicked: {}", e))??;
+
+    signal_task.abort();
+    if let Ok(mut d) = display.lock() {
+        d.clear();
+    }
+
+    if res.cancelled {
+        println!();
+        println!(
+            "  {} Restore cancelled after {} verified chunk(s). Vault package untouched.",
+            theme.badge_warn(),
+            res.chunks_verified
+        );
+        return Ok(());
+    }
+
+    let avg_mbps = if res.elapsed.as_secs_f64() > 0.01 {
+        (res.total_raw_bytes as f64 / (1024.0 * 1024.0)) / res.elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    println!();
+    print!("{}", theme.section_header("RESTORE VERIFIED"));
+    println!(
+        "  {} {}",
+        theme.dim("Game        :"),
+        theme.paint(&res.game_name, Theme::HIGHLIGHT, true)
+    );
+    println!(
+        "  {} {}",
+        theme.dim("Restored To :"),
+        theme.paint(&res.dest_dir.display().to_string(), Theme::PRIMARY, true)
+    );
+    println!(
+        "  {} {} file(s), {} empty dir(s), {} chunk(s) verified",
+        theme.dim("Contents    :"),
+        res.files_restored,
+        res.empty_dirs_restored,
+        res.chunks_verified
+    );
+    println!(
+        "  {} {} in {:.2}s (avg {:.1} MB/s)",
+        theme.dim("Throughput  :"),
+        format_bytes(res.total_raw_bytes),
+        res.elapsed.as_secs_f32(),
+        avg_mbps
+    );
+    if res.symlinks_noted > 0 {
+        println!(
+            "  {} {} symlink(s)/junction(s) were noted in manifest and skipped for safety.",
+            theme.badge_warn(),
+            res.symlinks_noted
+        );
+    }
+    println!("{}", theme.divider());
+    println!(
+        "  {} Every chunk and restored file passed BLAKE3 verification. Vault package untouched.",
+        theme.badge_ok()
+    );
+    println!();
+    Ok(())
+}
+
+/// Read-only deep integrity audit of a finalized `.valv/` package.
+pub async fn run_phase4_verify(theme: Theme, package_dir: &Path) -> Result<()> {
+    println!();
+    print!("{}", theme.section_header("DEEP INTEGRITY AUDIT"));
+    println!(
+        "  {} {}",
+        theme.dim("Package:"),
+        theme.paint(&package_dir.display().to_string(), Theme::ACCENT, true)
+    );
+
+    let interactive_tty = io::stdout().is_terminal();
+    let display = std::sync::Arc::new(std::sync::Mutex::new(RestoreDisplay::new(
+        theme,
+        interactive_tty,
+    )));
+    let display_cb = display.clone();
+    let pkg_owned = package_dir.to_path_buf();
+
+    let report = tokio::task::spawn_blocking(move || {
+        verify_package_deep(&pkg_owned, move |done, total| {
+            if let Ok(mut d) = display_cb.lock() {
+                d.update_chunks(done, total, done as u64, total as u64, Duration::from_secs(0));
+            }
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("verify task panicked: {}", e))??;
+
+    if let Ok(mut d) = display.lock() {
+        d.clear();
+    }
+
+    println!(
+        "  {} {} passed full BLAKE3 + decompression audit ({} chunks, {} files, {:.2}s).",
+        theme.badge_ok(),
+        theme.paint(&report.game_name, Theme::HIGHLIGHT, true),
+        report.chunks_verified,
+        report.files_declared,
+        report.elapsed.as_secs_f32()
+    );
+    println!();
+    Ok(())
+}
+
+fn truncate_col(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix)
 }
 
 fn prompt_line(theme: Theme, label: &str) -> Result<String> {
