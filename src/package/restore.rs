@@ -1,40 +1,38 @@
-//! Verified, bounded-memory package restoration and deep integrity auditing (Phase 4.2).
+//! Verified, bounded-memory pipelined package restoration and deep integrity auditing (Phase 4.2).
 //!
-//! Pipeline (exact reverse of Phase 3 streaming transfer):
+//! 3-stage bounded pipeline overlapping SMB I/O, CPU verify/decompress, and SSD writes:
 //! ```text
-//! SERVER STORAGE (.valv/data/chunk_NNNNNN)
-//!       |
-//!       v
-//! CHUNK READER (single-pass, bounded memory — 1 chunk at a time)
-//!       |
-//!       v
-//! STORED BLAKE3 VERIFICATION
-//!       |
-//!       v
-//! LOSSLESS DECOMPRESSION (Zstd / LZ4 / None) + RAW BLAKE3 VERIFICATION
-//!       |
-//!       v
-//! FILE RECONSTRUCTION (traversal-guarded, creates empty dirs & 0-byte files)
-//!       |
-//!       v
-//! WHOLE-FILE BLAKE3 VERIFICATION + METADATA RESTORATION (mtime, readonly, Unix mode)
+//! [Stage 1: SMB Reader]      sequential chunk reads (bounded sync_channel)
+//!          |
+//!          v
+//! [Stage 2: Verify/Decode]   stored BLAKE3 -> pre-sized decompress -> raw BLAKE3 (bounded sync_channel)
+//!          |
+//!          v
+//! [Stage 3: SSD Writer]      BufWriter<File> + open-handle set_modified() on EOF
+//!          |
+//!          v
+//! WHOLE-FILE BLAKE3 VERIFICATION + readonly / Unix mode restoration
 //! ```
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
-use crate::compression::decompress_bytes;
+use crate::compression::decompress_bytes_with_hint;
 use crate::package::chunk::is_safe_chunk_filename;
 use crate::package::manifest::{Manifest, MANIFEST_FILENAME};
 use crate::scanner::enumerator::{validate_relative_path, FileMetadataSnapshot};
 use crate::utils::hashing::{verify_bytes, verify_file_hash};
+
+const RESTORE_PIPE_DEPTH: usize = 2;
+const RESTORE_BUF_WRITER_BYTES: usize = 256 * 1024; // 256 KB buffered SSD writes
 
 /// Cooperative cancellation handle for restore/verify operations.
 #[derive(Clone, Default)]
@@ -66,6 +64,7 @@ pub enum RestoreEvent {
         completed_chunks: usize,
         total_chunks: usize,
         raw_bytes_done: u64,
+        stored_bytes_done: u64,
         total_raw_bytes: u64,
         elapsed: Duration,
     },
@@ -85,6 +84,9 @@ pub struct RestoreResult {
     pub chunks_verified: usize,
     pub symlinks_noted: usize,
     pub total_raw_bytes: u64,
+    pub total_stored_bytes: u64,
+    pub restore_elapsed: Duration,
+    pub verify_elapsed: Duration,
     pub elapsed: Duration,
     pub cancelled: bool,
 }
@@ -106,6 +108,13 @@ struct TargetWrite {
     file_offset: u64,
     offset_in_chunk: u64,
     length: u64,
+}
+
+struct DecodedChunk {
+    id: u64,
+    raw_size: u64,
+    stored_size: u64,
+    raw_bytes: Vec<u8>,
 }
 
 /// Safely resolve a validated relative path inside `dest_root`.
@@ -137,8 +146,8 @@ fn safe_join_dest(dest_root: &Path, relative_path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Restore a finalized `.valv/` package to `dest_dir` with full chunk + whole-file
-/// BLAKE3 verification and restoration of empty directories and file metadata.
+/// Restore a finalized `.valv/` package to `dest_dir` using a bounded 3-stage pipeline,
+/// verifying every chunk (stored + raw BLAKE3) and every reconstructed file (whole-file BLAKE3).
 pub fn restore_package<F>(
     package_dir: &Path,
     dest_dir: &Path,
@@ -157,7 +166,12 @@ where
         );
     }
 
-    // Pre-validate every output path before writing a single byte to disk!
+    // Pre-validate every output path and chunk filename before writing a single byte!
+    for chunk in &manifest.chunks {
+        if !is_safe_chunk_filename(&chunk.filename) {
+            bail!("unsafe chunk filename '{}'", chunk.filename);
+        }
+    }
     for file in &manifest.files {
         let _ = safe_join_dest(dest_dir, &file.relative_path)?;
     }
@@ -175,9 +189,10 @@ where
     });
 
     // Build inverted index: chunk_id -> ordered slices to write out.
-    // Ensures every chunk is read from SMB, BLAKE3-verified, and decompressed EXACTLY ONCE.
     let mut chunk_targets: BTreeMap<u64, Vec<TargetWrite>> = BTreeMap::new();
+    let mut remaining_bytes: Vec<u64> = Vec::with_capacity(manifest.files.len());
     for (file_idx, file) in manifest.files.iter().enumerate() {
+        remaining_bytes.push(file.size);
         let mut running_offset = 0u64;
         for slice in &file.slices {
             chunk_targets
@@ -194,135 +209,277 @@ where
     }
 
     let data_dir = package_dir.join("data");
+    let mut mtime_applied: Vec<bool> = vec![false; manifest.files.len()];
     let mut chunks_verified = 0usize;
     let mut raw_bytes_done = 0u64;
-    let mut active_writer: Option<(usize, File)> = None;
+    let mut stored_bytes_done = 0u64;
+    let mut cancelled = false;
 
-    // 1. Stream chunks sequentially (bounded memory: 1 chunk at a time)
-    for chunk in &manifest.chunks {
-        if cancel.is_cancelled() {
-            drop(active_writer);
-            return Ok(RestoreResult {
-                dest_dir: dest_dir.to_path_buf(),
-                game_name: manifest.game_name,
-                files_restored: 0,
-                empty_dirs_restored: 0,
-                chunks_verified,
-                symlinks_noted: manifest.symlinks.len(),
+    // 3-stage bounded pipeline: SMB Read -> Verify + Decompress -> BufWriter SSD Write
+    let pipeline_res: Result<()> = std::thread::scope(|scope| {
+        let (stored_tx, stored_rx) = sync_channel::<Result<(usize, Vec<u8>)>>(RESTORE_PIPE_DEPTH);
+        let (decoded_tx, decoded_rx) = sync_channel::<Result<DecodedChunk>>(RESTORE_PIPE_DEPTH);
+
+        let chunks_ref = &manifest.chunks;
+        let data_dir_ref = &data_dir;
+        let cancel_r = cancel;
+        let reader_handle = scope.spawn(move || {
+            for (idx, chunk) in chunks_ref.iter().enumerate() {
+                if cancel_r.is_cancelled() {
+                    break;
+                }
+                let chunk_path = data_dir_ref.join(&chunk.filename);
+                let read_res = fs::read(&chunk_path).with_context(|| {
+                    format!("failed reading chunk '{}' from vault", chunk_path.display())
+                });
+                let failed = read_res.is_err();
+                if stored_tx.send(read_res.map(|b| (idx, b))).is_err() || failed {
+                    break;
+                }
+            }
+        });
+
+        let cancel_d = cancel;
+        let decoder_handle = scope.spawn(move || {
+            for msg in stored_rx {
+                if cancel_d.is_cancelled() {
+                    break;
+                }
+                let (idx, stored_bytes) = match msg {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = decoded_tx.send(Err(err));
+                        break;
+                    }
+                };
+                let chunk = &chunks_ref[idx];
+                let decoded_res: Result<DecodedChunk> = (|| {
+                    if stored_bytes.len() as u64 != chunk.stored_size {
+                        bail!(
+                            "chunk {} stored size mismatch ({} != {})",
+                            chunk.id,
+                            stored_bytes.len(),
+                            chunk.stored_size
+                        );
+                    }
+                    if !verify_bytes(&stored_bytes, &chunk.stored_blake3) {
+                        bail!(
+                            "chunk {} failed stored BLAKE3 checksum — data corruption detected!",
+                            chunk.id
+                        );
+                    }
+                    let raw_bytes = decompress_bytes_with_hint(
+                        &stored_bytes,
+                        chunk.algorithm,
+                        chunk.raw_size as usize,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed decompressing chunk {} ({})",
+                            chunk.id,
+                            chunk.algorithm.display_name()
+                        )
+                    })?;
+                    if raw_bytes.len() as u64 != chunk.raw_size {
+                        bail!(
+                            "chunk {} decompressed size mismatch ({} != {})",
+                            chunk.id,
+                            raw_bytes.len(),
+                            chunk.raw_size
+                        );
+                    }
+                    if !verify_bytes(&raw_bytes, &chunk.raw_blake3) {
+                        bail!(
+                            "chunk {} failed raw BLAKE3 checksum after decompression — corruption detected!",
+                            chunk.id
+                        );
+                    }
+                    Ok(DecodedChunk {
+                        id: chunk.id,
+                        raw_size: chunk.raw_size,
+                        stored_size: chunk.stored_size,
+                        raw_bytes,
+                    })
+                })();
+
+                let failed = decoded_res.is_err();
+                if decoded_tx.send(decoded_res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+
+        // Stage 3: buffered sequential SSD writer with open-handle mtime restoration
+        let mut active_writer: Option<(usize, BufWriter<File>)> = None;
+        let mut write_err: Option<anyhow::Error> = None;
+
+        for msg in decoded_rx {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let decoded = match msg {
+                Ok(d) => d,
+                Err(err) => {
+                    write_err = Some(err);
+                    break;
+                }
+            };
+
+            if let Some(targets) = chunk_targets.get(&decoded.id) {
+                for target in targets {
+                    let s = target.offset_in_chunk as usize;
+                    let e = s + target.length as usize;
+                    let slice = &decoded.raw_bytes[s..e];
+
+                    let need_open = active_writer
+                        .as_ref()
+                        .map(|(idx, _)| *idx != target.file_idx)
+                        .unwrap_or(true);
+
+                    if need_open {
+                        if let Some((prev_idx, mut prev_writer)) = active_writer.take() {
+                            if let Err(err) = prev_writer.flush() {
+                                write_err = Some(err.into());
+                                break;
+                            }
+                            if remaining_bytes[prev_idx] == 0 {
+                                if let Some(st) =
+                                    meta_to_system_time(&manifest.files[prev_idx].metadata)
+                                {
+                                    if prev_writer.get_ref().set_modified(st).is_ok() {
+                                        mtime_applied[prev_idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let file_entry = &manifest.files[target.file_idx];
+                        let out_path = match safe_join_dest(dest_dir, &file_entry.relative_path) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                write_err = Some(err);
+                                break;
+                            }
+                        };
+                        if let Some(parent) = out_path.parent() {
+                            if let Err(err) = fs::create_dir_all(parent).with_context(|| {
+                                format!("failed creating directory '{}'", parent.display())
+                            }) {
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        let mut fh = match OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .read(false)
+                            .open(&out_path)
+                            .with_context(|| {
+                                format!("failed opening output file '{}'", out_path.display())
+                            }) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                write_err = Some(err);
+                                break;
+                            }
+                        };
+                        if let Err(err) = fh.seek(SeekFrom::Start(target.file_offset)) {
+                            write_err = Some(err.into());
+                            break;
+                        }
+                        active_writer = Some((
+                            target.file_idx,
+                            BufWriter::with_capacity(RESTORE_BUF_WRITER_BYTES, fh),
+                        ));
+                    }
+
+                    if let Some((_, ref mut bw)) = active_writer {
+                        if let Err(err) = bw.write_all(slice) {
+                            write_err = Some(err.into());
+                            break;
+                        }
+                        remaining_bytes[target.file_idx] =
+                            remaining_bytes[target.file_idx].saturating_sub(target.length);
+                    }
+                }
+            }
+
+            if write_err.is_some() {
+                break;
+            }
+
+            chunks_verified += 1;
+            raw_bytes_done = raw_bytes_done.saturating_add(decoded.raw_size);
+            stored_bytes_done = stored_bytes_done.saturating_add(decoded.stored_size);
+            on_event(RestoreEvent::ChunkProgress {
+                completed_chunks: chunks_verified,
+                total_chunks: manifest.chunks.len(),
+                raw_bytes_done,
+                stored_bytes_done,
                 total_raw_bytes: manifest.total_raw_bytes,
                 elapsed: started.elapsed(),
-                cancelled: true,
             });
         }
 
-        if !is_safe_chunk_filename(&chunk.filename) {
-            bail!("unsafe chunk filename '{}'", chunk.filename);
-        }
-        let chunk_path = data_dir.join(&chunk.filename);
-        let stored_bytes = fs::read(&chunk_path).with_context(|| {
-            format!("failed reading chunk '{}' from vault", chunk_path.display())
-        })?;
-
-        if stored_bytes.len() as u64 != chunk.stored_size {
-            bail!(
-                "chunk {} stored size mismatch ({} != {})",
-                chunk.id,
-                stored_bytes.len(),
-                chunk.stored_size
-            );
-        }
-        if !verify_bytes(&stored_bytes, &chunk.stored_blake3) {
-            bail!(
-                "chunk {} failed stored BLAKE3 checksum — data corruption detected!",
-                chunk.id
-            );
-        }
-
-        let raw_bytes = decompress_bytes(&stored_bytes, chunk.algorithm).with_context(|| {
-            format!("failed decompressing chunk {} ({})", chunk.id, chunk.algorithm.display_name())
-        })?;
-
-        if raw_bytes.len() as u64 != chunk.raw_size {
-            bail!(
-                "chunk {} decompressed size mismatch ({} != {})",
-                chunk.id,
-                raw_bytes.len(),
-                chunk.raw_size
-            );
-        }
-        if !verify_bytes(&raw_bytes, &chunk.raw_blake3) {
-            bail!(
-                "chunk {} failed raw BLAKE3 checksum after decompression — corruption detected!",
-                chunk.id
-            );
-        }
-
-        if let Some(targets) = chunk_targets.get(&chunk.id) {
-            for target in targets {
-                let s = target.offset_in_chunk as usize;
-                let e = s + target.length as usize;
-                let slice = &raw_bytes[s..e];
-
-                let need_open = active_writer
-                    .as_ref()
-                    .map(|(idx, _)| *idx != target.file_idx)
-                    .unwrap_or(true);
-
-                if need_open {
-                    if let Some((_, mut prev)) = active_writer.take() {
-                        prev.flush()?;
-                    }
-                    let file_entry = &manifest.files[target.file_idx];
-                    let out_path = safe_join_dest(dest_dir, &file_entry.relative_path)?;
-                    if let Some(parent) = out_path.parent() {
-                        fs::create_dir_all(parent).with_context(|| {
-                            format!("failed creating directory '{}'", parent.display())
-                        })?;
-                    }
-                    let mut fh = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .read(false)
-                        .open(&out_path)
-                        .with_context(|| {
-                            format!("failed opening output file '{}'", out_path.display())
-                        })?;
-                    fh.seek(SeekFrom::Start(target.file_offset))?;
-                    active_writer = Some((target.file_idx, fh));
-                }
-
-                if let Some((_, ref mut fh)) = active_writer {
-                    fh.seek(SeekFrom::Start(target.file_offset))?;
-                    fh.write_all(slice)?;
+        // Flush & apply mtime on the very last open writer
+        if let Some((last_idx, mut last_writer)) = active_writer.take() {
+            if let Err(err) = last_writer.flush() {
+                if write_err.is_none() {
+                    write_err = Some(err.into());
                 }
             }
+            if remaining_bytes[last_idx] == 0 {
+                if let Some(st) = meta_to_system_time(&manifest.files[last_idx].metadata) {
+                    if last_writer.get_ref().set_modified(st).is_ok() {
+                        mtime_applied[last_idx] = true;
+                    }
+                }
+            }
+            let _ = last_writer.get_ref().sync_all();
         }
 
-        chunks_verified += 1;
-        raw_bytes_done = raw_bytes_done.saturating_add(chunk.raw_size);
-        on_event(RestoreEvent::ChunkProgress {
-            completed_chunks: chunks_verified,
-            total_chunks: manifest.chunks.len(),
-            raw_bytes_done,
+        let _ = reader_handle.join();
+        let _ = decoder_handle.join();
+
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        Ok(())
+    });
+
+    pipeline_res?;
+
+    if cancelled || cancel.is_cancelled() {
+        return Ok(RestoreResult {
+            dest_dir: dest_dir.to_path_buf(),
+            game_name: manifest.game_name,
+            files_restored: 0,
+            empty_dirs_restored: 0,
+            chunks_verified,
+            symlinks_noted: manifest.symlinks.len(),
             total_raw_bytes: manifest.total_raw_bytes,
+            total_stored_bytes: manifest.total_stored_bytes,
+            restore_elapsed: started.elapsed(),
+            verify_elapsed: Duration::ZERO,
             elapsed: started.elapsed(),
+            cancelled: true,
         });
     }
 
-    if let Some((_, mut fh)) = active_writer.take() {
-        fh.flush()?;
-        fh.sync_all()?;
-    }
-
     // 2. Recreate 0-byte files (not represented in chunk slices)
-    for file_entry in &manifest.files {
+    for (idx, file_entry) in manifest.files.iter().enumerate() {
         if file_entry.size == 0 {
             let out_path = safe_join_dest(dest_dir, &file_entry.relative_path)?;
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            File::create(&out_path)
+            let fh = File::create(&out_path)
                 .with_context(|| format!("failed creating empty file '{}'", out_path.display()))?;
+            if let Some(st) = meta_to_system_time(&file_entry.metadata) {
+                if fh.set_modified(st).is_ok() {
+                    mtime_applied[idx] = true;
+                }
+            }
         }
     }
 
@@ -333,7 +490,10 @@ where
             .with_context(|| format!("failed creating empty directory '{}'", dir_path.display()))?;
     }
 
-    // 4. Whole-file BLAKE3 verification + metadata restoration
+    let restore_elapsed = started.elapsed();
+
+    // 4. Whole-file BLAKE3 verification + remaining metadata (readonly / Unix mode)
+    let verify_started = Instant::now();
     let total_files = manifest.files.len();
     for (idx, file_entry) in manifest.files.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -345,6 +505,9 @@ where
                 chunks_verified,
                 symlinks_noted: manifest.symlinks.len(),
                 total_raw_bytes: manifest.total_raw_bytes,
+                total_stored_bytes: manifest.total_stored_bytes,
+                restore_elapsed,
+                verify_elapsed: verify_started.elapsed(),
                 elapsed: started.elapsed(),
                 cancelled: true,
             });
@@ -371,13 +534,15 @@ where
             );
         }
 
-        apply_file_metadata(&out_path, &file_entry.metadata);
+        // Only re-open for mtime if it wasn't already applied on the open writer handle
+        apply_remaining_metadata(&out_path, &file_entry.metadata, mtime_applied[idx]);
 
         on_event(RestoreEvent::VerifyingFiles {
             verified: idx + 1,
             total: total_files,
         });
     }
+    let verify_elapsed = verify_started.elapsed();
 
     Ok(RestoreResult {
         dest_dir: dest_dir.to_path_buf(),
@@ -387,6 +552,9 @@ where
         chunks_verified,
         symlinks_noted: manifest.symlinks.len(),
         total_raw_bytes: manifest.total_raw_bytes,
+        total_stored_bytes: manifest.total_stored_bytes,
+        restore_elapsed,
+        verify_elapsed,
         elapsed: started.elapsed(),
         cancelled: false,
     })
@@ -426,9 +594,12 @@ where
         if !verify_bytes(&stored_bytes, &chunk.stored_blake3) {
             bail!("chunk {} stored BLAKE3 mismatch — corrupted!", chunk.id);
         }
-        let raw_bytes = decompress_bytes(&stored_bytes, chunk.algorithm).with_context(|| {
-            format!("chunk {} decompression failed", chunk.id)
-        })?;
+        let raw_bytes = decompress_bytes_with_hint(
+            &stored_bytes,
+            chunk.algorithm,
+            chunk.raw_size as usize,
+        )
+        .with_context(|| format!("chunk {} decompression failed", chunk.id))?;
         if raw_bytes.len() as u64 != chunk.raw_size {
             bail!(
                 "chunk {} raw size mismatch ({} != {})",
@@ -454,17 +625,20 @@ where
     })
 }
 
-/// Best-effort restoration of modification time, Unix permission bits, and read-only flag.
-/// Applies `readonly` last so timestamps and writes always succeed first.
-fn apply_file_metadata(path: &Path, meta: &FileMetadataSnapshot) {
-    if let Some(secs) = meta.modified_unix_secs {
-        let nanos = meta.modified_nanos.unwrap_or(0);
-        let target_time = if secs >= 0 {
-            UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
-        } else {
-            UNIX_EPOCH.checked_sub(Duration::new((-secs) as u64, nanos))
-        };
-        if let Some(st) = target_time {
+fn meta_to_system_time(meta: &FileMetadataSnapshot) -> Option<SystemTime> {
+    let secs = meta.modified_unix_secs?;
+    let nanos = meta.modified_nanos.unwrap_or(0);
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::new((-secs) as u64, nanos))
+    }
+}
+
+/// Apply fallback mtime (only if not already set on open handle), Unix mode, and read-only flag.
+fn apply_remaining_metadata(path: &Path, meta: &FileMetadataSnapshot, mtime_already_set: bool) {
+    if !mtime_already_set {
+        if let Some(st) = meta_to_system_time(meta) {
             if let Ok(fh) = OpenOptions::new().write(true).open(path) {
                 let _ = fh.set_modified(st);
             }
@@ -484,7 +658,3 @@ fn apply_file_metadata(path: &Path, meta: &FileMetadataSnapshot) {
         }
     }
 }
-
-/// Suppress unused import warnings on platforms where `SystemTime` is only needed indirectly.
-#[allow(dead_code)]
-fn _assert_system_time_type(_: SystemTime) {}

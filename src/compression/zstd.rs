@@ -1,5 +1,7 @@
-//! Lossless Zstandard (Zstd) compression wrapper.
+//! Lossless Zstandard (Zstd) compression wrapper with thread-local context reuse
+//! and pre-sized decompression buffers.
 
+use std::cell::RefCell;
 use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result};
@@ -7,24 +9,54 @@ use anyhow::{Context, Result};
 pub const MIN_LEVEL: i32 = 1;
 pub const MAX_LEVEL: i32 = 19;
 pub const DEFAULT_LEVEL: i32 = 3;
+/// Upper safety cap for pre-allocated decode hints (matches max 64 MiB chunk size).
+const MAX_DECODE_HINT_BYTES: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    /// Cached per-thread Zstd compression context (`CCtx`) to eliminate per-chunk alloc overhead.
+    static TLS_COMPRESSOR: RefCell<Option<(i32, ::zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+}
 
 /// Clamp user-configured Zstd compression level to a safe supported range.
 pub fn clamp_level(level: i32) -> i32 {
     level.clamp(MIN_LEVEL, MAX_LEVEL)
 }
 
-/// Compress `input` using Zstandard at `level` (clamped to `1..=19`).
+/// Compress `input` using Zstandard at `level` (clamped to `1..=19`), reusing a
+/// thread-local `CCtx` across chunks.
 pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>> {
     let clamped = clamp_level(level);
-    ::zstd::bulk::compress(input, clamped)
-        .with_context(|| format!("Zstandard compression failed (level {})", clamped))
+    TLS_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_init = match slot.as_ref() {
+            Some((cached_level, _)) => *cached_level != clamped,
+            None => true,
+        };
+        if needs_init {
+            let comp = ::zstd::bulk::Compressor::new(clamped)
+                .with_context(|| format!("failed to initialize Zstd compressor (level {})", clamped))?;
+            *slot = Some((clamped, comp));
+        }
+        let (_, compressor) = slot.as_mut().expect("compressor initialized");
+        compressor
+            .compress(input)
+            .with_context(|| format!("Zstandard compression failed (level {})", clamped))
+    })
 }
 
 /// Decompress a Zstandard frame stream losslessly back to its exact original bytes.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
+    decompress_with_hint(input, 0)
+}
+
+/// Decompress a Zstandard frame stream into a pre-allocated buffer sized to `raw_size_hint`
+/// (clamped safely to `MAX_DECODE_HINT_BYTES`).
+pub fn decompress_with_hint(input: &[u8], raw_size_hint: usize) -> Result<Vec<u8>> {
     let mut decoder = ::zstd::stream::read::Decoder::new(Cursor::new(input))
         .context("failed to initialize Zstandard decoder")?;
-    let mut out = Vec::new();
+    let initial_cap = raw_size_hint.min(MAX_DECODE_HINT_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
     decoder
         .read_to_end(&mut out)
         .context("Zstandard decompression failed (data may be truncated or corrupted)")?;
@@ -41,7 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_text_empty_and_binary() {
+    fn roundtrips_text_empty_and_binary_with_context_reuse() {
         let cases: Vec<Vec<u8>> = vec![
             Vec::new(),
             b"single line".to_vec(),
@@ -49,10 +81,12 @@ mod tests {
             (0u32..10_000).flat_map(|i| i.wrapping_mul(2654435761).to_le_bytes()).collect(),
         ];
 
-        for data in cases {
-            let enc = compress(&data, DEFAULT_LEVEL).unwrap();
-            let dec = decompress(&enc).unwrap();
-            assert_eq!(dec, data, "Zstd round-trip must be byte-for-byte identical");
+        for level in [1, DEFAULT_LEVEL] {
+            for data in &cases {
+                let enc = compress(data, level).unwrap();
+                let dec = decompress_with_hint(&enc, data.len()).unwrap();
+                assert_eq!(&dec, data, "Zstd round-trip must be byte-for-byte identical");
+            }
         }
     }
 

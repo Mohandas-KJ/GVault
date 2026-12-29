@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 use gvault::compression::CompressionAlgorithm;
-use gvault::config::{CompressionConfig, TransferConfig};
+use gvault::config::{CompressionConfig, TransferConfig, VerifyMode};
 use gvault::package::manifest::Manifest;
 use gvault::package::restore::{restore_package, verify_package_deep, RestoreCancel};
 use gvault::scanner::analyzer::{analyze_directory, TransferPlan};
@@ -72,7 +72,8 @@ async fn transfer_game(src: &Path, vault: &Path, algo: CompressionAlgorithm) -> 
         compression_workers: 2,
         transfer_concurrency: 2,
         max_buffer_chunks: 4,
-        verify_written_chunks: true,
+        verify_mode: VerifyMode::FinalPass,
+        sync_per_chunk: false,
         max_chunk_retries: 2,
     };
 

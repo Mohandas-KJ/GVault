@@ -2,11 +2,12 @@
 //!
 //! Coordinates:
 //! - Stage 1: Read-only streaming chunk reader + single-pass per-file BLAKE3
-//! - Stage 2: Parallel compression pool (Zstd / LZ4 / raw fallback)
-//! - Stage 3: Parallel atomic SMB chunk writer + read-back BLAKE3 verification
-//! - Persistent checkpoints with verified resume & duplicate chunk detection
-//! - Full post-transfer package verification + atomic `.partial/` -> `.valv/` rename
+//! - Stage 2: Parallel compression pool (parallel `raw_blake3` + Zstd/LZ4/raw fallback)
+//! - Stage 3: Parallel atomic SMB chunk writer (configurable `sync_per_chunk` & `verify_mode`)
+//! - Lock-free-I/O periodic checkpoints with verified resume & duplicate chunk detection
+//! - Final verification pass (single-pass or paranoid) + atomic `.partial/` -> `.valv/` rename
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::compression::{compress_if_smaller, CompressionAlgorithm};
-use crate::config::TransferConfig;
+use crate::config::{TransferConfig, VerifyMode};
 use crate::package::chunk::{chunk_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, ManifestFileEntry, PackagePaths};
 use crate::scanner::analyzer::TransferPlan;
@@ -30,6 +31,8 @@ use crate::transfer::receiver::{
 };
 use crate::transfer::sender::{expected_chunk_count, stream_source_chunks};
 use crate::utils::hashing::hash_bytes;
+
+const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Cooperative cancellation handle (used by Ctrl+C handler to pause & checkpoint cleanly).
 #[derive(Clone, Default)]
@@ -130,6 +133,9 @@ pub enum TransferResult {
         resumed_chunks: u64,
         total_raw_bytes: u64,
         total_stored_bytes: u64,
+        verify_mode: VerifyMode,
+        transfer_elapsed: Duration,
+        verify_elapsed: Duration,
         elapsed: Duration,
     },
     Cancelled {
@@ -193,6 +199,9 @@ where
     let chunk_size = transfer_cfg.chunk_size_bytes();
     let total_chunks = expected_chunk_count(plan.snapshot.total_bytes, chunk_size);
     let total_raw_bytes = plan.snapshot.total_bytes;
+    let verify_mode = transfer_cfg.verify_mode;
+    let verify_per_chunk = verify_mode.verify_per_chunk();
+    let sync_per_chunk = transfer_cfg.sync_per_chunk;
 
     let initial_cp = match resume_checkpoint {
         Some(cp) if cp.is_compatible_with(plan, chunk_size) => cp,
@@ -219,7 +228,7 @@ where
     let (file_tx, mut file_rx) = mpsc::channel::<ManifestFileEntry>(128);
     let (write_tx, mut write_rx) = mpsc::channel::<PreparedChunk>(write_cap);
 
-    // Stage 1: streaming read-only file reader
+    // Stage 1: streaming read-only file reader (single-pass per-file BLAKE3 only)
     let source_root = plan.snapshot.root_path.clone();
     let files_owned = plan.snapshot.files.clone();
     let reader_cancel = cancel.inner();
@@ -243,8 +252,9 @@ where
         collected
     });
 
-    // Shared checkpoint & progress state
+    // Shared checkpoint, verified chunk IDs, & progress state
     let cp_shared = Arc::new(Mutex::new(initial_cp));
+    let verified_ids = Arc::new(Mutex::new(HashSet::<u64>::new()));
     let raw_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stored_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let chunks_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -252,15 +262,15 @@ where
     let last_cp_save = Arc::new(Mutex::new(Instant::now()));
     let event_cb = Arc::new(Mutex::new(on_event));
 
-    // Stage 2: bounded parallel compression pool (checks verified resume chunks first!)
+    // Stage 2: bounded parallel compression pool (computes `raw_blake3` in parallel!)
     let comp_workers = transfer_cfg.effective_compression_workers();
     let comp_sem = Arc::new(Semaphore::new(comp_workers));
     let algo = plan.strategy.algorithm;
     let zstd_level = plan.strategy.zstd_level;
     let data_dir_for_comp = paths.partial_data_dir();
-    let cp_path_for_comp = paths.partial_checkpoint_path();
     let comp_cancel = cancel.clone();
     let cp_for_comp = cp_shared.clone();
+    let verified_ids_c = verified_ids.clone();
     let raw_done_c = raw_done.clone();
     let stored_done_c = stored_done.clone();
     let chunks_done_c = chunks_done.clone();
@@ -276,7 +286,6 @@ where
                 break;
             }
 
-            // Check if this chunk was already written & verified in an earlier run
             let candidate_existing = {
                 let guard = cp_for_comp.lock().await;
                 guard.completed_chunks.get(&raw_chunk.id).cloned()
@@ -285,6 +294,7 @@ where
             let permit = comp_sem.clone().acquire_owned().await?;
             let data_dir = data_dir_for_comp.clone();
             let write_tx_c = write_tx.clone();
+            let verified_ids_t = verified_ids_c.clone();
             let raw_done_t = raw_done_c.clone();
             let stored_done_t = stored_done_c.clone();
             let chunks_done_t = chunks_done_c.clone();
@@ -294,19 +304,47 @@ where
             tasks.spawn(async move {
                 let _permit = permit;
 
-                // Resume verification: NEVER skip a chunk unless file exists, size matches,
-                // stored BLAKE3 matches, AND source raw_blake3 still matches!
-                if let Some(existing_rec) = candidate_existing {
-                    let data_dir_v = data_dir.clone();
-                    let raw_hash = raw_chunk.raw_blake3.clone();
-                    let rec_v = existing_rec.clone();
-                    let is_valid = tokio::task::spawn_blocking(move || {
-                        verify_resumable_chunk(&data_dir_v, &rec_v, &raw_hash)
-                    })
-                    .await
-                    .unwrap_or(false);
+                // Compute raw chunk BLAKE3 + check verified resume or compress in parallel
+                enum Stage2Out {
+                    Resumed(ChunkRecord),
+                    Prepared(PreparedChunk),
+                }
 
-                    if is_valid {
+                let stage2 = tokio::task::spawn_blocking(move || -> Result<Stage2Out> {
+                    let raw_blake3 = hash_bytes(&raw_chunk.data);
+
+                    // Resume verification: NEVER skip unless file exists, size matches,
+                    // stored BLAKE3 matches, AND source raw_blake3 still matches!
+                    if let Some(existing_rec) = candidate_existing {
+                        if verify_resumable_chunk(&data_dir, &existing_rec, &raw_blake3) {
+                            return Ok(Stage2Out::Resumed(existing_rec));
+                        }
+                    }
+
+                    let raw_size = raw_chunk.data.len() as u64;
+                    let encoded = compress_if_smaller(&raw_chunk.data, algo, zstd_level)?;
+                    let stored_size = encoded.data.len() as u64;
+                    let stored_blake3 = hash_bytes(&encoded.data);
+                    let record = ChunkRecord {
+                        id: raw_chunk.id,
+                        filename: chunk_filename(raw_chunk.id),
+                        algorithm: encoded.algorithm,
+                        raw_size,
+                        stored_size,
+                        raw_blake3,
+                        stored_blake3,
+                    };
+                    Ok(Stage2Out::Prepared(PreparedChunk {
+                        record,
+                        bytes: encoded.data,
+                    }))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("compression worker panicked: {}", e))??;
+
+                match stage2 {
+                    Stage2Out::Resumed(existing_rec) => {
+                        verified_ids_t.lock().await.insert(existing_rec.id);
                         let r_done = raw_done_t.fetch_add(existing_rec.raw_size, Ordering::Relaxed)
                             + existing_rec.raw_size;
                         let s_done =
@@ -325,41 +363,17 @@ where
                             total_raw_bytes,
                             elapsed: started.elapsed(),
                         });
-                        return Ok::<(), anyhow::Error>(());
+                    }
+                    Stage2Out::Prepared(prepared) => {
+                        write_tx_c
+                            .send(prepared)
+                            .await
+                            .map_err(|_| anyhow::anyhow!("writer channel closed unexpectedly"))?;
                     }
                 }
-
-                // Compress (with automatic raw fallback if chunk doesn't shrink)
-                let prepared = tokio::task::spawn_blocking(move || -> Result<PreparedChunk> {
-                    let raw_size = raw_chunk.data.len() as u64;
-                    let encoded = compress_if_smaller(&raw_chunk.data, algo, zstd_level)?;
-                    let stored_size = encoded.data.len() as u64;
-                    let stored_blake3 = hash_bytes(&encoded.data);
-                    let record = ChunkRecord {
-                        id: raw_chunk.id,
-                        filename: chunk_filename(raw_chunk.id),
-                        algorithm: encoded.algorithm,
-                        raw_size,
-                        stored_size,
-                        raw_blake3: raw_chunk.raw_blake3,
-                        stored_blake3,
-                    };
-                    Ok(PreparedChunk {
-                        record,
-                        bytes: encoded.data,
-                    })
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("compression worker panicked: {}", e))??;
-
-                write_tx_c
-                    .send(prepared)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("writer channel closed unexpectedly"))?;
                 Ok(())
             });
 
-            // Reap any finished compression tasks promptly to surface errors fast
             while let Some(res) = tasks.try_join_next() {
                 if let Err(e) = res.unwrap_or_else(|je| Err(anyhow::anyhow!("{}", je))) {
                     first_err = Some(e);
@@ -380,22 +394,21 @@ where
             }
         }
 
-        let _ = cp_path_for_comp;
         if let Some(err) = first_err {
             return Err(err);
         }
         Ok::<(), anyhow::Error>(())
     });
 
-    // Stage 3: bounded parallel SMB chunk writer with atomic temp->rename & read-back BLAKE3
+    // Stage 3: bounded parallel SMB chunk writer
     let writer_concurrency = transfer_cfg.transfer_concurrency.max(1);
     let writer_sem = Arc::new(Semaphore::new(writer_concurrency));
-    let verify_after_write = transfer_cfg.verify_written_chunks;
     let max_retries = transfer_cfg.max_chunk_retries;
     let data_dir_for_write = paths.partial_data_dir();
     let cp_path_for_write = paths.partial_checkpoint_path();
     let writer_cancel = cancel.clone();
     let cp_for_write = cp_shared.clone();
+    let verified_ids_w = verified_ids.clone();
     let last_save_w = last_cp_save.clone();
     let event_cb_w = event_cb.clone();
     let resumed_done_w = resumed_done.clone();
@@ -412,6 +425,7 @@ where
             let data_dir = data_dir_for_write.clone();
             let cp_path = cp_path_for_write.clone();
             let cp_t = cp_for_write.clone();
+            let verified_ids_t = verified_ids_w.clone();
             let last_save_t = last_save_w.clone();
             let raw_done_t = raw_done.clone();
             let stored_done_t = stored_done.clone();
@@ -425,21 +439,38 @@ where
                 let bytes = prepared.bytes;
 
                 tokio::task::spawn_blocking(move || {
-                    write_and_verify_chunk(&data_dir, &rec_write, &bytes, verify_after_write, max_retries)
+                    write_and_verify_chunk(
+                        &data_dir,
+                        &rec_write,
+                        &bytes,
+                        verify_per_chunk,
+                        sync_per_chunk,
+                        max_retries,
+                    )
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("writer worker panicked: {}", e))??;
 
-                // Update checkpoint & persist periodically (throttled to <= 1s per write)
+                if verify_per_chunk {
+                    verified_ids_t.lock().await.insert(prepared.record.id);
+                }
+
+                // Clone checkpoint under lock, DROP lock, THEN perform SMB checkpoint I/O!
                 let (r_size, s_size) = (prepared.record.raw_size, prepared.record.stored_size);
-                {
+                let snapshot_to_save = {
                     let mut cp = cp_t.lock().await;
                     let inserted = cp.record_verified_chunk(prepared.record);
                     let mut last = last_save_t.lock().await;
-                    if inserted && last.elapsed() >= Duration::from_secs(1) {
-                        cp.save_atomic(&cp_path)?;
+                    if inserted && last.elapsed() >= CHECKPOINT_SAVE_INTERVAL {
                         *last = Instant::now();
+                        Some(cp.clone())
+                    } else {
+                        None
                     }
+                };
+                if let Some(cp_snap) = snapshot_to_save {
+                    let _ = tokio::task::spawn_blocking(move || cp_snap.save_atomic(&cp_path))
+                        .await;
                 }
 
                 let r_done = raw_done_t.fetch_add(r_size, Ordering::Relaxed) + r_size;
@@ -498,7 +529,9 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("file collector panicked: {}", e))?;
 
-    // Always flush the latest verified checkpoint immediately on cancel or error!
+    let transfer_elapsed = started.elapsed();
+
+    // Always flush the latest checkpoint immediately on cancel or error!
     let final_cp = cp_shared.lock().await.clone();
     if cancel.is_cancelled() || reader_res.is_err() || comp_res.is_err() || writer_res.is_err() {
         let _ = final_cp.save_atomic(&paths.partial_checkpoint_path());
@@ -547,21 +580,31 @@ where
     );
     manifest.validate()?;
 
-    // Verify EVERY single chunk on disk before renaming `.partial/` -> `.valv/`
+    // Final verification pass: avoids duplicate read-back according to `verify_mode`!
+    let verify_started = Instant::now();
+    let already_verified = verified_ids.lock().await.clone();
+    let verify_all_bytes = verify_mode.verify_final_pass_bytes();
     let data_dir_verify = paths.partial_data_dir();
     let manifest_verify = manifest.clone();
     let cb_verify = event_cb.clone();
     tokio::task::spawn_blocking(move || {
-        verify_complete_package_chunks(&data_dir_verify, &manifest_verify, |done, total| {
-            let mut cb = cb_verify.blocking_lock();
-            cb(TransferEvent::Verifying {
-                verified: done,
-                total,
-            });
-        })
+        verify_complete_package_chunks(
+            &data_dir_verify,
+            &manifest_verify,
+            &already_verified,
+            verify_all_bytes,
+            |done, total| {
+                let mut cb = cb_verify.blocking_lock();
+                cb(TransferEvent::Verifying {
+                    verified: done,
+                    total,
+                });
+            },
+        )
     })
     .await
     .map_err(|e| anyhow::anyhow!("verification task panicked: {}", e))??;
+    let verify_elapsed = verify_started.elapsed();
 
     {
         let mut cb = event_cb.lock().await;
@@ -575,6 +618,7 @@ where
         "requested_algorithm": plan.strategy.algorithm,
         "zstd_level": plan.strategy.zstd_level,
         "chunk_size": chunk_size,
+        "verify_mode": verify_mode,
         "total_files": manifest.total_files,
         "total_raw_bytes": manifest.total_raw_bytes,
         "total_stored_bytes": manifest.total_stored_bytes,
@@ -600,6 +644,9 @@ where
         resumed_chunks: resumed_done.load(Ordering::Relaxed),
         total_raw_bytes: manifest.total_raw_bytes,
         total_stored_bytes: manifest.total_stored_bytes,
+        verify_mode,
+        transfer_elapsed,
+        verify_elapsed,
         elapsed: started.elapsed(),
     })
 }

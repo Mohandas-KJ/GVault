@@ -128,20 +128,70 @@ impl Default for CompressionConfig {
     }
 }
 
+/// Chunk integrity verification strategy before finalizing `.partial/` -> `.valv/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyMode {
+    /// Write all chunks cleanly, then perform one sequential BLAKE3 read-back pass before finalize.
+    #[default]
+    FinalPass,
+    /// Read back and BLAKE3-verify each chunk immediately after writing; skip duplicate final read.
+    PerChunk,
+    /// Perform both per-chunk read-back verification and a full sequential final pass.
+    Paranoid,
+}
+
+impl VerifyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FinalPass => "final_pass",
+            Self::PerChunk => "per_chunk",
+            Self::Paranoid => "paranoid",
+        }
+    }
+
+    pub fn verify_per_chunk(self) -> bool {
+        matches!(self, Self::PerChunk | Self::Paranoid)
+    }
+
+    pub fn verify_final_pass_bytes(self) -> bool {
+        matches!(self, Self::FinalPass | Self::Paranoid)
+    }
+}
+
+impl std::str::FromStr for VerifyMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "final_pass" | "final" => Ok(Self::FinalPass),
+            "per_chunk" | "chunk" => Ok(Self::PerChunk),
+            "paranoid" | "both" => Ok(Self::Paranoid),
+            other => Err(format!(
+                "invalid verify mode '{}' (expected: final-pass, per-chunk, or paranoid)",
+                other
+            )),
+        }
+    }
+}
+
 /// Streaming transfer engine configuration (Phase 3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransferConfig {
-    /// Independent chunk size in MB (PLAN.md candidates: 4, 8, 16; clamped 1..=64).
+    /// Independent chunk size in MB (candidates: 8, 16, 32; clamped 1..=64).
     pub chunk_size_mb: u64,
     /// Parallel compression workers (0 = auto-detect from CPU cores).
     pub compression_workers: usize,
-    /// Parallel independent chunk writes over SMB.
+    /// Parallel independent chunk writes over SMB (2 balances SMB latency vs HDD seeking).
     pub transfer_concurrency: usize,
     /// Bounded raw chunk buffer count (limits peak memory usage).
     pub max_buffer_chunks: usize,
-    /// Re-read and BLAKE3-verify every chunk immediately after writing to SMB storage.
-    pub verify_written_chunks: bool,
+    /// Verification strategy (avoids redundant double read-back by default).
+    pub verify_mode: VerifyMode,
+    /// Force synchronous `sync_all()` (`SMB2 FLUSH`) on every staging chunk write.
+    /// Metadata files (`checkpoint.json`, `manifest.json`, `package_info.json`) always sync.
+    pub sync_per_chunk: bool,
     /// Maximum retries per chunk on transient I/O or verification failures.
     pub max_chunk_retries: u32,
 }
@@ -149,11 +199,12 @@ pub struct TransferConfig {
 impl Default for TransferConfig {
     fn default() -> Self {
         Self {
-            chunk_size_mb: 8,
+            chunk_size_mb: 16,
             compression_workers: 0,
-            transfer_concurrency: 4,
-            max_buffer_chunks: 8,
-            verify_written_chunks: true,
+            transfer_concurrency: 2,
+            max_buffer_chunks: 6,
+            verify_mode: VerifyMode::FinalPass,
+            sync_per_chunk: false,
             max_chunk_retries: 3,
         }
     }

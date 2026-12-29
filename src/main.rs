@@ -10,7 +10,7 @@ use gvault::cli::menu::{
     run_phase4_verify, run_vault_action_menu, RunOptions,
 };
 use gvault::cli::Theme;
-use gvault::config::Config;
+use gvault::config::{Config, VerifyMode};
 use gvault::{APP_NAME, VERSION};
 
 #[derive(Debug, Parser)]
@@ -60,6 +60,18 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     game: Option<String>,
 
+    /// Override chunk size in MB (1..=64, default: 16)
+    #[arg(long, value_name = "MB")]
+    chunk_size: Option<u64>,
+
+    /// Override concurrent SMB chunk writers (default: 2)
+    #[arg(long, value_name = "N")]
+    concurrency: Option<usize>,
+
+    /// Override verification strategy: final-pass, per-chunk, or paranoid
+    #[arg(long, value_name = "MODE")]
+    verify_mode: Option<VerifyMode>,
+
     /// Disable colored terminal output
     #[arg(long)]
     no_color: bool,
@@ -84,9 +96,18 @@ async fn main() {
         .try_init();
 
     let mut theme = Theme::detect(args.no_color);
-    let config = Config::load().map(|(c, _)| c).unwrap_or_default();
+    let mut config = Config::load().map(|(c, _)| c).unwrap_or_default();
     if config.ui.no_color {
         theme.color_enabled = false;
+    }
+    if let Some(cs) = args.chunk_size {
+        config.transfer.chunk_size_mb = cs.clamp(1, 64);
+    }
+    if let Some(c) = args.concurrency {
+        config.transfer.transfer_concurrency = c.max(1);
+    }
+    if let Some(vm) = args.verify_mode {
+        config.transfer.verify_mode = vm;
     }
 
     // Standalone read-only deep verify
@@ -167,7 +188,16 @@ async fn main() {
     };
 
     match run_phase1(theme, opts).await {
-        Ok(Some(ready)) => {
+        Ok(Some(mut ready)) => {
+            if let Some(cs) = args.chunk_size {
+                ready.config.transfer.chunk_size_mb = cs.clamp(1, 64);
+            }
+            if let Some(c) = args.concurrency {
+                ready.config.transfer.transfer_concurrency = c.max(1);
+            }
+            if let Some(vm) = args.verify_mode {
+                ready.config.transfer.verify_mode = vm;
+            }
             if let Err(err) = run_vault_action_menu(theme, &ready, args.game).await {
                 eprintln!("{} {} error: {:#}", theme.badge_err(), APP_NAME, err);
                 std::process::exit(1);

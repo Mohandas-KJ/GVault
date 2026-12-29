@@ -1,5 +1,6 @@
 //! Safe server-side chunk writer, integrity verifier, and atomic package finalizer.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -14,15 +15,17 @@ use crate::package::manifest::{Manifest, PackagePaths};
 use crate::utils::filesystem::atomic_write_file;
 use crate::utils::hashing::verify_file_hash;
 
-/// Atomically write a chunk file under `data_dir` (temp file -> fsync -> rename)
-/// and optionally re-read it back to verify its BLAKE3 digest.
+/// Atomically write a chunk file under `data_dir` (temp file -> flush -> [optional sync_all]
+/// -> rename) and optionally re-read it back to verify its BLAKE3 digest.
 ///
-/// Retries transient I/O or verification failures up to `max_retries`.
+/// Metadata files (`checkpoint.json`, `manifest.json`, `package_info.json`) always
+/// use hard `sync_all()` via `atomic_write_file`.
 pub fn write_and_verify_chunk(
     data_dir: &Path,
     record: &ChunkRecord,
     bytes: &[u8],
     verify_after_write: bool,
+    sync_per_chunk: bool,
     max_retries: u32,
 ) -> Result<()> {
     if !is_safe_chunk_filename(&record.filename) {
@@ -42,7 +45,15 @@ pub fn write_and_verify_chunk(
     let mut last_err: Option<anyhow::Error> = None;
 
     for attempt in 1..=attempts {
-        let res = write_chunk_once(data_dir, &final_path, &record.filename, bytes, &record.stored_blake3, verify_after_write);
+        let res = write_chunk_once(
+            &final_path,
+            data_dir,
+            &record.filename,
+            bytes,
+            &record.stored_blake3,
+            verify_after_write,
+            sync_per_chunk,
+        );
         match res {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -58,12 +69,13 @@ pub fn write_and_verify_chunk(
 }
 
 fn write_chunk_once(
-    data_dir: &Path,
     final_path: &Path,
+    data_dir: &Path,
     filename: &str,
     bytes: &[u8],
     expected_blake3: &str,
     verify_after_write: bool,
+    sync_per_chunk: bool,
 ) -> Result<()> {
     let temp_path = data_dir.join(format!(".{}.{}.tmp", filename, Uuid::new_v4().simple()));
 
@@ -73,7 +85,9 @@ fn write_chunk_once(
         f.write_all(bytes)
             .with_context(|| format!("failed to write temp chunk {}", temp_path.display()))?;
         f.flush()?;
-        f.sync_all()?;
+        if sync_per_chunk {
+            f.sync_all()?;
+        }
         Ok(())
     })();
 
@@ -141,11 +155,14 @@ pub fn cleanup_orphan_temp_files(data_dir: &Path) -> usize {
     removed
 }
 
-/// Verify EVERY chunk listed in `manifest` exists on disk under `data_dir` with exact
-/// stored byte length and exact stored BLAKE3 digest.
+/// Verify chunks listed in `manifest` exist under `data_dir` with exact stored byte length,
+/// and BLAKE3-verify either every chunk (`verify_all_bytes = true`) or any chunk not present
+/// in `already_verified_ids`.
 pub fn verify_complete_package_chunks<F>(
     data_dir: &Path,
     manifest: &Manifest,
+    already_verified_ids: &HashSet<u64>,
+    verify_all_bytes: bool,
     mut on_progress: F,
 ) -> Result<()>
 where
@@ -167,13 +184,15 @@ where
                 chunk.stored_size
             );
         }
-        let ok = verify_file_hash(&path, &chunk.stored_blake3)
-            .with_context(|| format!("failed reading chunk {} during verification", chunk.id))?;
-        if !ok {
-            bail!(
-                "chunk {} failed final BLAKE3 verification — package NOT finalized",
-                chunk.id
-            );
+        if verify_all_bytes || !already_verified_ids.contains(&chunk.id) {
+            let ok = verify_file_hash(&path, &chunk.stored_blake3)
+                .with_context(|| format!("failed reading chunk {} during verification", chunk.id))?;
+            if !ok {
+                bail!(
+                    "chunk {} failed final BLAKE3 verification — package NOT finalized",
+                    chunk.id
+                );
+            }
         }
         on_progress(idx + 1, total);
     }

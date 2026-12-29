@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 
 use gvault::compression::{decompress_bytes, CompressionAlgorithm};
-use gvault::config::{CompressionConfig, TransferConfig};
+use gvault::config::{CompressionConfig, TransferConfig, VerifyMode};
 use gvault::package::manifest::{Manifest, PackagePaths};
 use gvault::scanner::analyzer::{analyze_directory, TransferPlan};
 use gvault::transfer::checkpoint::TransferCheckpoint;
@@ -128,7 +128,8 @@ async fn streaming_transfer_roundtrips_all_algorithms() {
             compression_workers: 2,
             transfer_concurrency: 2,
             max_buffer_chunks: 4,
-            verify_written_chunks: true,
+            verify_mode: VerifyMode::FinalPass,
+            sync_per_chunk: false,
             max_chunk_retries: 2,
         };
 
@@ -193,7 +194,8 @@ async fn resumes_verified_chunks_and_heals_corrupted_partial_chunk() {
         compression_workers: 2,
         transfer_concurrency: 2,
         max_buffer_chunks: 4,
-        verify_written_chunks: true,
+        verify_mode: VerifyMode::PerChunk,
+        sync_per_chunk: false,
         max_chunk_retries: 2,
     };
 

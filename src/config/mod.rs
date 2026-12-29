@@ -7,5 +7,5 @@ pub mod settings;
 
 pub use settings::{
     CompressionConfig, Config, DiscoveryConfig, SavedVault, SecurityConfig, TransferConfig,
-    UiConfig,
+    UiConfig, VerifyMode,
 };

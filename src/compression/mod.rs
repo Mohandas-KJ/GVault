@@ -55,8 +55,17 @@ pub fn compress_bytes(input: &[u8], algo: CompressionAlgorithm, zstd_level: i32)
 
 /// Decompress a byte slice previously produced by `compress_bytes`.
 pub fn decompress_bytes(input: &[u8], algo: CompressionAlgorithm) -> Result<Vec<u8>> {
+    decompress_bytes_with_hint(input, algo, 0)
+}
+
+/// Decompress a byte slice with a pre-allocation hint for `raw_size` to avoid Vec growth.
+pub fn decompress_bytes_with_hint(
+    input: &[u8],
+    algo: CompressionAlgorithm,
+    raw_size_hint: usize,
+) -> Result<Vec<u8>> {
     match algo {
-        CompressionAlgorithm::Zstd => zstd::decompress(input),
+        CompressionAlgorithm::Zstd => zstd::decompress_with_hint(input, raw_size_hint),
         CompressionAlgorithm::Lz4 => lz4::decompress(input),
         CompressionAlgorithm::None => Ok(input.to_vec()),
     }

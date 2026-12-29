@@ -1501,7 +1501,7 @@ pub async fn run_phase3(
         theme.paint(&target_display.display().to_string(), Theme::ACCENT, true)
     );
     println!(
-        "  {} {} chunks of {} MB  |  {} compression workers  |  {} parallel writes  |  verify: {}",
+        "  {} {} chunks of {} MB  |  {} compression workers  |  {} parallel writes  |  verify: {}{}",
         theme.dim("Pipeline     :"),
         crate::transfer::sender::expected_chunk_count(
             plan.snapshot.total_bytes,
@@ -1510,7 +1510,8 @@ pub async fn run_phase3(
         config.transfer.chunk_size_mb.clamp(1, 64),
         config.transfer.effective_compression_workers(),
         config.transfer.transfer_concurrency.max(1),
-        if config.transfer.verify_written_chunks { "BLAKE3" } else { "off" }
+        config.transfer.verify_mode.label(),
+        if config.transfer.sync_per_chunk { " + sync" } else { "" }
     );
     println!(
         "{}",
@@ -1593,6 +1594,9 @@ pub async fn run_phase3(
             resumed_chunks,
             total_raw_bytes,
             total_stored_bytes,
+            verify_mode,
+            transfer_elapsed,
+            verify_elapsed,
             elapsed,
         } => {
             let saved_bytes = total_raw_bytes.saturating_sub(total_stored_bytes);
@@ -1601,8 +1605,13 @@ pub async fn run_phase3(
             } else {
                 0.0
             };
-            let avg_mbps = if elapsed.as_secs_f64() > 0.01 {
+            let avg_raw_mbps = if elapsed.as_secs_f64() > 0.01 {
                 (total_raw_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+            let avg_wire_mbps = if transfer_elapsed.as_secs_f64() > 0.01 {
+                (total_stored_bytes as f64 / (1024.0 * 1024.0)) / transfer_elapsed.as_secs_f64()
             } else {
                 0.0
             };
@@ -1635,10 +1644,18 @@ pub async fn run_phase3(
                 saved_pct
             );
             println!(
-                "  {} {:.2}s (avg {:.1} MB/s)",
-                theme.dim("Elapsed      :"),
+                "  {} {:.2}s total (transfer: {:.2}s | final verify [{}]: {:.2}s)",
+                theme.dim("Timing       :"),
                 elapsed.as_secs_f32(),
-                avg_mbps
+                transfer_elapsed.as_secs_f32(),
+                verify_mode.label(),
+                verify_elapsed.as_secs_f32()
+            );
+            println!(
+                "  {} {:.1} MB/s raw avg  |  {:.1} MB/s wire avg",
+                theme.dim("Throughput   :"),
+                avg_raw_mbps,
+                avg_wire_mbps
             );
             println!("{}", theme.divider());
             println!(
@@ -1989,12 +2006,14 @@ pub async fn run_phase4_restore(
                     completed_chunks,
                     total_chunks,
                     raw_bytes_done,
+                    stored_bytes_done,
                     total_raw_bytes,
                     elapsed,
                 } => d.update_chunks(
                     completed_chunks,
                     total_chunks,
                     raw_bytes_done,
+                    stored_bytes_done,
                     total_raw_bytes,
                     elapsed,
                 ),
@@ -2022,8 +2041,13 @@ pub async fn run_phase4_restore(
         return Ok(());
     }
 
-    let avg_mbps = if res.elapsed.as_secs_f64() > 0.01 {
+    let avg_raw_mbps = if res.elapsed.as_secs_f64() > 0.01 {
         (res.total_raw_bytes as f64 / (1024.0 * 1024.0)) / res.elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    let avg_wire_mbps = if res.restore_elapsed.as_secs_f64() > 0.01 {
+        (res.total_stored_bytes as f64 / (1024.0 * 1024.0)) / res.restore_elapsed.as_secs_f64()
     } else {
         0.0
     };
@@ -2048,11 +2072,17 @@ pub async fn run_phase4_restore(
         res.chunks_verified
     );
     println!(
-        "  {} {} in {:.2}s (avg {:.1} MB/s)",
-        theme.dim("Throughput  :"),
-        format_bytes(res.total_raw_bytes),
+        "  {} {:.2}s total (extract: {:.2}s | file verify: {:.2}s)",
+        theme.dim("Timing      :"),
         res.elapsed.as_secs_f32(),
-        avg_mbps
+        res.restore_elapsed.as_secs_f32(),
+        res.verify_elapsed.as_secs_f32()
+    );
+    println!(
+        "  {} {:.1} MB/s raw avg  |  {:.1} MB/s wire avg",
+        theme.dim("Throughput  :"),
+        avg_raw_mbps,
+        avg_wire_mbps
     );
     if res.symlinks_noted > 0 {
         println!(
@@ -2091,7 +2121,7 @@ pub async fn run_phase4_verify(theme: Theme, package_dir: &Path) -> Result<()> {
     let report = tokio::task::spawn_blocking(move || {
         verify_package_deep(&pkg_owned, move |done, total| {
             if let Ok(mut d) = display_cb.lock() {
-                d.update_chunks(done, total, done as u64, total as u64, Duration::from_secs(0));
+                d.update_chunks(done, total, done as u64, done as u64, total as u64, Duration::from_secs(0));
             }
         })
     })

@@ -47,15 +47,22 @@ max_sampled_files = 48
 prefer_lz4_ratio_margin_percent = 3.0
 
 [transfer]
-# Independent chunk size in MB (initial candidates: 4, 8, 16; valid range 1..=64)
-chunk_size_mb = 8
+# Independent chunk size in MB (candidates: 8, 16, 32; valid range 1..=64)
+chunk_size_mb = 16
 # Number of parallel compression worker tasks (0 = auto based on CPU cores)
 compression_workers = 0
 # Number of concurrent independent chunk writes to SMB storage
-transfer_concurrency = 4
+# (2 balances SMB latency and HDD seek contention; raise to 4+ for SSD destinations)
+transfer_concurrency = 2
 # Hard bound on in-flight raw chunk buffers held in memory
-max_buffer_chunks = 8
-# Read back every written chunk and verify its BLAKE3 digest
-verify_written_chunks = true
+max_buffer_chunks = 6
+# Verification strategy before finalizing .partial/ -> .valv/:
+#   "final_pass" : single sequential BLAKE3 read-back pass at end (recommended)
+#   "per_chunk"  : BLAKE3 read-back immediately after each chunk write
+#   "paranoid"   : both per-chunk AND full final sequential pass
+verify_mode = "final_pass"
+# Force synchronous fsync (SMB2 FLUSH) on every staging chunk write.
+# Durable sync_all() is always kept on checkpoint.json, manifest.json, and package_info.json.
+sync_per_chunk = false
 # Retry count for transient chunk write/verify errors
 max_chunk_retries = 3
