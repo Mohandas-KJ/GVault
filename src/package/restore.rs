@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -224,14 +224,39 @@ where
         let data_dir_ref = &data_dir;
         let cancel_r = cancel;
         let reader_handle = scope.spawn(move || {
+            // Keep one open file handle per pack shard so sequential chunks stream with zero reopen overhead.
+            let mut open_pack: Option<(String, File, u64)> = None;
             for (idx, chunk) in chunks_ref.iter().enumerate() {
                 if cancel_r.is_cancelled() {
                     break;
                 }
-                let chunk_path = data_dir_ref.join(&chunk.filename);
-                let read_res = fs::read(&chunk_path).with_context(|| {
-                    format!("failed reading chunk '{}' from vault", chunk_path.display())
-                });
+                let read_res: Result<Vec<u8>> = (|| {
+                    let need_open = open_pack
+                        .as_ref()
+                        .map(|(name, _, _)| name != &chunk.filename)
+                        .unwrap_or(true);
+                    if need_open {
+                        let chunk_path = data_dir_ref.join(&chunk.filename);
+                        let fh = File::open(&chunk_path).with_context(|| {
+                            format!("failed opening vault file '{}'", chunk_path.display())
+                        })?;
+                        open_pack = Some((chunk.filename.clone(), fh, 0));
+                    }
+                    let (_, fh, cur_pos) = open_pack.as_mut().expect("pack handle open");
+                    if *cur_pos != chunk.offset {
+                        fh.seek(SeekFrom::Start(chunk.offset))?;
+                        *cur_pos = chunk.offset;
+                    }
+                    let mut buf = vec![0u8; chunk.stored_size as usize];
+                    fh.read_exact(&mut buf).with_context(|| {
+                        format!(
+                            "failed reading chunk {} from '{}' at offset {}",
+                            chunk.id, chunk.filename, chunk.offset
+                        )
+                    })?;
+                    *cur_pos = cur_pos.saturating_add(chunk.stored_size);
+                    Ok(buf)
+                })();
                 let failed = read_res.is_err();
                 if stored_tx.send(read_res.map(|b| (idx, b))).is_err() || failed {
                     break;
@@ -575,22 +600,36 @@ where
 
     let data_dir = package_dir.join("data");
     let total = manifest.chunks.len();
+    let mut open_pack: Option<(String, File, u64)> = None;
 
     for (idx, chunk) in manifest.chunks.iter().enumerate() {
         if !is_safe_chunk_filename(&chunk.filename) {
             bail!("unsafe chunk filename '{}'", chunk.filename);
         }
-        let chunk_path = data_dir.join(&chunk.filename);
-        let stored_bytes = fs::read(&chunk_path)
-            .with_context(|| format!("missing or unreadable chunk '{}'", chunk_path.display()))?;
-        if stored_bytes.len() as u64 != chunk.stored_size {
-            bail!(
-                "chunk {} size mismatch ({} != {})",
-                chunk.id,
-                stored_bytes.len(),
-                chunk.stored_size
-            );
+        let need_open = open_pack
+            .as_ref()
+            .map(|(name, _, _)| name != &chunk.filename)
+            .unwrap_or(true);
+        if need_open {
+            let chunk_path = data_dir.join(&chunk.filename);
+            let fh = File::open(&chunk_path).with_context(|| {
+                format!("missing or unreadable vault file '{}'", chunk_path.display())
+            })?;
+            open_pack = Some((chunk.filename.clone(), fh, 0));
         }
+        let (_, fh, cur_pos) = open_pack.as_mut().expect("pack handle open");
+        if *cur_pos != chunk.offset {
+            fh.seek(SeekFrom::Start(chunk.offset))?;
+            *cur_pos = chunk.offset;
+        }
+        let mut stored_bytes = vec![0u8; chunk.stored_size as usize];
+        fh.read_exact(&mut stored_bytes).with_context(|| {
+            format!(
+                "missing or truncated chunk {} in '{}' at offset {}",
+                chunk.id, chunk.filename, chunk.offset
+            )
+        })?;
+        *cur_pos = cur_pos.saturating_add(chunk.stored_size);
         if !verify_bytes(&stored_bytes, &chunk.stored_blake3) {
             bail!("chunk {} stored BLAKE3 mismatch — corrupted!", chunk.id);
         }

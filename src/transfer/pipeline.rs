@@ -3,9 +3,9 @@
 //! Coordinates:
 //! - Stage 1: Read-only streaming chunk reader + single-pass per-file BLAKE3
 //! - Stage 2: Parallel compression pool (parallel `raw_blake3` + Zstd/LZ4/raw fallback)
-//! - Stage 3: Parallel atomic SMB chunk writer (configurable `sync_per_chunk` & `verify_mode`)
-//! - Lock-free-I/O periodic checkpoints with verified resume & duplicate chunk detection
-//! - Final verification pass (single-pass or paranoid) + atomic `.partial/` -> `.valv/` rename
+//! - Stage 3: Sequential pack-shard writer(s) (`data/pack_000001.gvp`, 4 MiB BufWriter)
+//! - Lock-free-I/O periodic checkpoints with verified offset-aware resume
+//! - Pipelined read-ahead final verification + atomic `.partial/` -> `.valv/` rename
 
 use std::collections::HashSet;
 use std::fs;
@@ -21,18 +21,17 @@ use uuid::Uuid;
 
 use crate::compression::{compress_if_smaller, CompressionAlgorithm};
 use crate::config::{TransferConfig, VerifyMode};
-use crate::package::chunk::{chunk_filename, ChunkRecord};
+use crate::package::chunk::{is_pack_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, ManifestFileEntry, PackagePaths};
 use crate::scanner::analyzer::TransferPlan;
 use crate::transfer::checkpoint::{verify_resumable_chunk, TransferCheckpoint};
 use crate::transfer::receiver::{
-    cleanup_orphan_temp_files, finalize_package, verify_complete_package_chunks,
-    write_and_verify_chunk,
+    cleanup_orphan_temp_files, finalize_package, verify_complete_package_chunks, PackWriter,
 };
 use crate::transfer::sender::{expected_chunk_count, stream_source_chunks};
 use crate::utils::hashing::hash_bytes;
 
-const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Cooperative cancellation handle (used by Ctrl+C handler to pause & checkpoint cleanly).
 #[derive(Clone, Default)]
@@ -146,11 +145,46 @@ pub enum TransferResult {
 }
 
 struct PreparedChunk {
-    record: ChunkRecord,
+    id: u64,
+    algorithm: CompressionAlgorithm,
+    raw_size: u64,
+    raw_blake3: String,
+    stored_blake3: String,
     bytes: Vec<u8>,
 }
 
-/// Execute a full bounded-memory, verified, resumable transfer into `vault_root`.
+/// Parse the numeric shard ID from `pack_000001.gvp`.
+fn parse_pack_shard_id(name: &str) -> Option<u32> {
+    name.strip_prefix("pack_")?
+        .strip_suffix(".gvp")?
+        .parse::<u32>()
+        .ok()
+}
+
+/// Determine the highest existing pack shard ID and its highest valid byte end offset.
+fn resume_pack_tail(cp: &TransferCheckpoint) -> (u32, u64) {
+    let mut best_shard = 0u32;
+    let mut best_end = 0u64;
+    for rec in cp.completed_chunks.values() {
+        if is_pack_filename(&rec.filename) {
+            if let Some(shard_id) = parse_pack_shard_id(&rec.filename) {
+                let end = rec.offset.saturating_add(rec.stored_size);
+                if shard_id > best_shard || (shard_id == best_shard && end > best_end) {
+                    best_shard = shard_id;
+                    best_end = end;
+                }
+            }
+        }
+    }
+    if best_shard == 0 {
+        (1, 0)
+    } else {
+        (best_shard, best_end)
+    }
+}
+
+/// Execute a full bounded-memory, verified, resumable transfer into `vault_root`
+/// using sequential pack shards (`data/pack_000001.gvp`).
 ///
 /// The original source directory is NEVER modified or deleted.
 #[allow(clippy::too_many_arguments)]
@@ -193,7 +227,6 @@ where
         )
     })?;
 
-    // Clean leftover `.tmp` chunk fragments from any prior interrupted run.
     let _ = cleanup_orphan_temp_files(&paths.partial_data_dir());
 
     let chunk_size = transfer_cfg.chunk_size_bytes();
@@ -210,8 +243,8 @@ where
     let resumable_count = initial_cp.completed_chunks.len();
     let package_uuid = initial_cp.package_uuid;
     let created_at = initial_cp.started_at;
+    let (resume_shard, resume_offset) = resume_pack_tail(&initial_cp);
 
-    // Persist initial checkpoint immediately so partial dir is always self-describing.
     initial_cp.save_atomic(&paths.partial_checkpoint_path())?;
 
     let started = Instant::now();
@@ -221,12 +254,12 @@ where
         resumable_chunks: resumable_count,
     });
 
-    // Bounded channels guarantee strict memory ceiling.
     let raw_cap = transfer_cfg.max_buffer_chunks.max(2);
-    let write_cap = (transfer_cfg.transfer_concurrency.max(1) * 2).max(2);
+    let writer_count = transfer_cfg.transfer_concurrency.max(1);
+    let write_cap = (writer_count * 3).max(4);
     let (raw_tx, mut raw_rx) = mpsc::channel(raw_cap);
     let (file_tx, mut file_rx) = mpsc::channel::<ManifestFileEntry>(128);
-    let (write_tx, mut write_rx) = mpsc::channel::<PreparedChunk>(write_cap);
+    let (write_tx, write_rx) = mpsc::channel::<PreparedChunk>(write_cap);
 
     // Stage 1: streaming read-only file reader (single-pass per-file BLAKE3 only)
     let source_root = plan.snapshot.root_path.clone();
@@ -243,7 +276,6 @@ where
         )
     });
 
-    // Collect ManifestFileEntry records concurrently
     let files_collector = tokio::spawn(async move {
         let mut collected = Vec::new();
         while let Some(entry) = file_rx.recv().await {
@@ -252,7 +284,6 @@ where
         collected
     });
 
-    // Shared checkpoint, verified chunk IDs, & progress state
     let cp_shared = Arc::new(Mutex::new(initial_cp));
     let verified_ids = Arc::new(Mutex::new(HashSet::<u64>::new()));
     let raw_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -262,7 +293,7 @@ where
     let last_cp_save = Arc::new(Mutex::new(Instant::now()));
     let event_cb = Arc::new(Mutex::new(on_event));
 
-    // Stage 2: bounded parallel compression pool (computes `raw_blake3` in parallel!)
+    // Stage 2: bounded parallel compression pool (parallel `raw_blake3` + Zstd/LZ4)
     let comp_workers = transfer_cfg.effective_compression_workers();
     let comp_sem = Arc::new(Semaphore::new(comp_workers));
     let algo = plan.strategy.algorithm;
@@ -304,7 +335,6 @@ where
             tasks.spawn(async move {
                 let _permit = permit;
 
-                // Compute raw chunk BLAKE3 + check verified resume or compress in parallel
                 enum Stage2Out {
                     Resumed(ChunkRecord),
                     Prepared(PreparedChunk),
@@ -313,8 +343,6 @@ where
                 let stage2 = tokio::task::spawn_blocking(move || -> Result<Stage2Out> {
                     let raw_blake3 = hash_bytes(&raw_chunk.data);
 
-                    // Resume verification: NEVER skip unless file exists, size matches,
-                    // stored BLAKE3 matches, AND source raw_blake3 still matches!
                     if let Some(existing_rec) = candidate_existing {
                         if verify_resumable_chunk(&data_dir, &existing_rec, &raw_blake3) {
                             return Ok(Stage2Out::Resumed(existing_rec));
@@ -323,19 +351,13 @@ where
 
                     let raw_size = raw_chunk.data.len() as u64;
                     let encoded = compress_if_smaller(&raw_chunk.data, algo, zstd_level)?;
-                    let stored_size = encoded.data.len() as u64;
                     let stored_blake3 = hash_bytes(&encoded.data);
-                    let record = ChunkRecord {
+                    Ok(Stage2Out::Prepared(PreparedChunk {
                         id: raw_chunk.id,
-                        filename: chunk_filename(raw_chunk.id),
                         algorithm: encoded.algorithm,
                         raw_size,
-                        stored_size,
                         raw_blake3,
                         stored_blake3,
-                    };
-                    Ok(Stage2Out::Prepared(PreparedChunk {
-                        record,
                         bytes: encoded.data,
                     }))
                 })
@@ -400,67 +422,92 @@ where
         Ok::<(), anyhow::Error>(())
     });
 
-    // Stage 3: bounded parallel SMB chunk writer
-    let writer_concurrency = transfer_cfg.transfer_concurrency.max(1);
-    let writer_sem = Arc::new(Semaphore::new(writer_concurrency));
-    let max_retries = transfer_cfg.max_chunk_retries;
-    let data_dir_for_write = paths.partial_data_dir();
-    let cp_path_for_write = paths.partial_checkpoint_path();
-    let writer_cancel = cancel.clone();
-    let cp_for_write = cp_shared.clone();
-    let verified_ids_w = verified_ids.clone();
-    let last_save_w = last_cp_save.clone();
-    let event_cb_w = event_cb.clone();
-    let resumed_done_w = resumed_done.clone();
+    // Stage 3: sequential PackWriter stream(s) — default 1 matches raw `Copy-Item` speed!
+    let shared_rx = Arc::new(Mutex::new(write_rx));
+    let mut writer_tasks = JoinSet::new();
 
-    let writer_handle = tokio::spawn(async move {
-        let mut tasks = JoinSet::new();
-        let mut first_err: Option<anyhow::Error> = None;
+    for idx in 0..writer_count {
+        let (shard_id, start_offset) = if idx == 0 {
+            (resume_shard, resume_offset)
+        } else {
+            // Secondary shards (only used when user explicitly sets --concurrency 2+)
+            (resume_shard.saturating_add(idx as u32 * 1000), 0)
+        };
+        let rx_w = shared_rx.clone();
+        let data_dir_w = paths.partial_data_dir();
+        let cp_path_w = paths.partial_checkpoint_path();
+        let cp_w = cp_shared.clone();
+        let verified_ids_w = verified_ids.clone();
+        let last_save_w = last_cp_save.clone();
+        let raw_done_w = raw_done.clone();
+        let stored_done_w = stored_done.clone();
+        let chunks_done_w = chunks_done.clone();
+        let resumed_done_w = resumed_done.clone();
+        let event_cb_w = event_cb.clone();
+        let cancel_w = cancel.clone();
 
-        while let Some(prepared) = write_rx.recv().await {
-            if writer_cancel.is_cancelled() || first_err.is_some() {
-                break;
-            }
-            let permit = writer_sem.clone().acquire_owned().await?;
-            let data_dir = data_dir_for_write.clone();
-            let cp_path = cp_path_for_write.clone();
-            let cp_t = cp_for_write.clone();
-            let verified_ids_t = verified_ids_w.clone();
-            let last_save_t = last_save_w.clone();
-            let raw_done_t = raw_done.clone();
-            let stored_done_t = stored_done.clone();
-            let chunks_done_t = chunks_done.clone();
-            let resumed_done_t = resumed_done_w.clone();
-            let event_cb_t = event_cb_w.clone();
+        writer_tasks.spawn(async move {
+            let mut pack_opt: Option<PackWriter> = None;
 
-            tasks.spawn(async move {
-                let _permit = permit;
-                let rec_write = prepared.record.clone();
-                let bytes = prepared.bytes;
+            loop {
+                if cancel_w.is_cancelled() {
+                    break;
+                }
+                let maybe_chunk = {
+                    let mut rx = rx_w.lock().await;
+                    rx.recv().await
+                };
+                let Some(prepared) = maybe_chunk else {
+                    break;
+                };
 
-                tokio::task::spawn_blocking(move || {
-                    write_and_verify_chunk(
-                        &data_dir,
-                        &rec_write,
+                // Open the sequential pack shard lazily on first chunk so empty shards aren't created.
+                let mut pack = match pack_opt.take() {
+                    Some(p) => p,
+                    None => {
+                        let d = data_dir_w.clone();
+                        tokio::task::spawn_blocking(move || PackWriter::open(&d, shard_id, start_offset))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("pack open panicked: {}", e))??
+                    }
+                };
+
+                let (chunk_id, chunk_algo, raw_size, raw_b3, stored_b3, bytes) = (
+                    prepared.id,
+                    prepared.algorithm,
+                    prepared.raw_size,
+                    prepared.raw_blake3,
+                    prepared.stored_blake3,
+                    prepared.bytes,
+                );
+
+                let (returned_pack, record) = tokio::task::spawn_blocking(move || -> Result<(PackWriter, ChunkRecord)> {
+                    let rec = pack.append_chunk(
+                        chunk_id,
+                        chunk_algo,
+                        raw_size,
+                        raw_b3,
+                        stored_b3,
                         &bytes,
                         verify_per_chunk,
                         sync_per_chunk,
-                        max_retries,
-                    )
+                    )?;
+                    Ok((pack, rec))
                 })
                 .await
-                .map_err(|e| anyhow::anyhow!("writer worker panicked: {}", e))??;
+                .map_err(|e| anyhow::anyhow!("pack writer panicked: {}", e))??;
+
+                pack_opt = Some(returned_pack);
 
                 if verify_per_chunk {
-                    verified_ids_t.lock().await.insert(prepared.record.id);
+                    verified_ids_w.lock().await.insert(record.id);
                 }
 
-                // Clone checkpoint under lock, DROP lock, THEN perform SMB checkpoint I/O!
-                let (r_size, s_size) = (prepared.record.raw_size, prepared.record.stored_size);
+                let (r_size, s_size) = (record.raw_size, record.stored_size);
                 let snapshot_to_save = {
-                    let mut cp = cp_t.lock().await;
-                    let inserted = cp.record_verified_chunk(prepared.record);
-                    let mut last = last_save_t.lock().await;
+                    let mut cp = cp_w.lock().await;
+                    let inserted = cp.record_verified_chunk(record);
+                    let mut last = last_save_w.lock().await;
                     if inserted && last.elapsed() >= CHECKPOINT_SAVE_INTERVAL {
                         *last = Instant::now();
                         Some(cp.clone())
@@ -469,16 +516,16 @@ where
                     }
                 };
                 if let Some(cp_snap) = snapshot_to_save {
-                    let _ = tokio::task::spawn_blocking(move || cp_snap.save_atomic(&cp_path))
-                        .await;
+                    let p = cp_path_w.clone();
+                    let _ = tokio::task::spawn_blocking(move || cp_snap.save_atomic(&p)).await;
                 }
 
-                let r_done = raw_done_t.fetch_add(r_size, Ordering::Relaxed) + r_size;
-                let s_done = stored_done_t.fetch_add(s_size, Ordering::Relaxed) + s_size;
-                let c_done = chunks_done_t.fetch_add(1, Ordering::Relaxed) + 1;
-                let res_done = resumed_done_t.load(Ordering::Relaxed);
+                let r_done = raw_done_w.fetch_add(r_size, Ordering::Relaxed) + r_size;
+                let s_done = stored_done_w.fetch_add(s_size, Ordering::Relaxed) + s_size;
+                let c_done = chunks_done_w.fetch_add(1, Ordering::Relaxed) + 1;
+                let res_done = resumed_done_w.load(Ordering::Relaxed);
 
-                let mut cb = event_cb_t.lock().await;
+                let mut cb = event_cb_w.lock().await;
                 cb(TransferEvent::ChunkProgress {
                     completed_chunks: c_done,
                     total_chunks,
@@ -488,50 +535,39 @@ where
                     total_raw_bytes,
                     elapsed: started.elapsed(),
                 });
-                Ok::<(), anyhow::Error>(())
-            });
+            }
 
-            while let Some(res) = tasks.try_join_next() {
-                if let Err(e) = res.unwrap_or_else(|je| Err(anyhow::anyhow!("{}", je))) {
-                    first_err = Some(e);
-                    writer_cancel.cancel();
-                    break;
-                }
+            if let Some(pack) = pack_opt {
+                tokio::task::spawn_blocking(move || pack.finish())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pack finish panicked: {}", e))??;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+
+    let mut writer_res: Result<()> = Ok(());
+    while let Some(res) = writer_tasks.join_next().await {
+        if let Err(e) = res.unwrap_or_else(|je| Err(anyhow::anyhow!("{}", je))) {
+            if writer_res.is_ok() {
+                writer_res = Err(e);
+                cancel.cancel();
             }
         }
+    }
 
-        while let Some(res) = tasks.join_next().await {
-            if let Err(e) = res.unwrap_or_else(|je| Err(anyhow::anyhow!("{}", je))) {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                    writer_cancel.cancel();
-                }
-            }
-        }
-
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
-
-    // Wait for all 3 pipeline stages to finish
     let reader_res = reader_handle
         .await
         .map_err(|e| anyhow::anyhow!("reader task panicked: {}", e))?;
     let comp_res = compressor_handle
         .await
         .map_err(|e| anyhow::anyhow!("compressor task panicked: {}", e))?;
-    let writer_res = writer_handle
-        .await
-        .map_err(|e| anyhow::anyhow!("writer task panicked: {}", e))?;
     let manifest_files = files_collector
         .await
         .map_err(|e| anyhow::anyhow!("file collector panicked: {}", e))?;
 
     let transfer_elapsed = started.elapsed();
 
-    // Always flush the latest checkpoint immediately on cancel or error!
     let final_cp = cp_shared.lock().await.clone();
     if cancel.is_cancelled() || reader_res.is_err() || comp_res.is_err() || writer_res.is_err() {
         let _ = final_cp.save_atomic(&paths.partial_checkpoint_path());
@@ -545,7 +581,6 @@ where
         });
     }
 
-    // Strict completeness checks BEFORE finalizing
     if manifest_files.len() != plan.snapshot.file_count() {
         let _ = final_cp.save_atomic(&paths.partial_checkpoint_path());
         bail!(
@@ -580,7 +615,7 @@ where
     );
     manifest.validate()?;
 
-    // Final verification pass: avoids duplicate read-back according to `verify_mode`!
+    // Pipelined sequential read-ahead final verification
     let verify_started = Instant::now();
     let already_verified = verified_ids.lock().await.clone();
     let verify_all_bytes = verify_mode.verify_final_pass_bytes();
@@ -615,6 +650,7 @@ where
         "package_uuid": package_uuid,
         "game_name": plan.game_name,
         "package_name": plan.package_name,
+        "layout": "pack_v1",
         "requested_algorithm": plan.strategy.algorithm,
         "zstd_level": plan.strategy.zstd_level,
         "chunk_size": chunk_size,
@@ -622,11 +658,6 @@ where
         "total_files": manifest.total_files,
         "total_raw_bytes": manifest.total_raw_bytes,
         "total_stored_bytes": manifest.total_stored_bytes,
-        "estimated_savings_bytes": match plan.strategy.algorithm {
-            CompressionAlgorithm::Zstd => plan.estimate.zstd.estimated_savings_bytes,
-            CompressionAlgorithm::Lz4 => plan.estimate.lz4.estimated_savings_bytes,
-            CompressionAlgorithm::None => 0,
-        },
         "completed_at": manifest.completed_at,
     }))?;
 

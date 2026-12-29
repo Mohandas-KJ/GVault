@@ -60,11 +60,11 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     game: Option<String>,
 
-    /// Override chunk size in MB (1..=64, default: 16)
+    /// Override chunk size in MB (1..=64, default: 32)
     #[arg(long, value_name = "MB")]
     chunk_size: Option<u64>,
 
-    /// Override concurrent SMB chunk writers (default: 2)
+    /// Override sequential pack stream writers (default: 1)
     #[arg(long, value_name = "N")]
     concurrency: Option<usize>,
 

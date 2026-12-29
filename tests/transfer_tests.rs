@@ -75,8 +75,11 @@ fn verify_package_reconstructs_exact_bytes(
     let data_dir = package_dir.join("data");
     let mut raw_chunks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for rec in &manifest.chunks {
-        let stored = fs::read(data_dir.join(&rec.filename)).unwrap();
-        assert_eq!(stored.len() as u64, rec.stored_size);
+        use std::io::{Read, Seek, SeekFrom};
+        let mut fh = File::open(data_dir.join(&rec.filename)).unwrap();
+        fh.seek(SeekFrom::Start(rec.offset)).unwrap();
+        let mut stored = vec![0u8; rec.stored_size as usize];
+        fh.read_exact(&mut stored).unwrap();
         assert!(verify_bytes(&stored, &rec.stored_blake3));
         let raw = decompress_bytes(&stored, rec.algorithm).unwrap();
         assert_eq!(raw.len() as u64, rec.raw_size);
@@ -192,7 +195,7 @@ async fn resumes_verified_chunks_and_heals_corrupted_partial_chunk() {
     let tcfg = TransferConfig {
         chunk_size_mb: 1,
         compression_workers: 2,
-        transfer_concurrency: 2,
+        transfer_concurrency: 1,
         max_buffer_chunks: 4,
         verify_mode: VerifyMode::PerChunk,
         sync_per_chunk: false,
@@ -219,22 +222,21 @@ async fn resumes_verified_chunks_and_heals_corrupted_partial_chunk() {
     let donor_manifest = Manifest::load_and_validate(&donor_pkg.join("manifest.json")).unwrap();
     assert!(donor_manifest.chunks.len() >= 3);
 
-    // Seed `.partial/` with chunks #1 (valid) and #2 (intentionally corrupted!)
+    // Seed `.partial/` with the sequential pack file containing chunk #1 (valid)
+    // and chunk #2 (intentionally corrupted inside the pack!)
     let paths = PackagePaths::new(vault_dir.path(), "F1_25");
     fs::create_dir_all(paths.partial_data_dir()).unwrap();
     fs::create_dir_all(paths.partial_metadata_dir()).unwrap();
 
     let c1 = &donor_manifest.chunks[0];
     let c2 = &donor_manifest.chunks[1];
-    fs::copy(
-        donor_pkg.join("data").join(&c1.filename),
-        paths.partial_data_dir().join(&c1.filename),
-    )
-    .unwrap();
+    assert_eq!(c1.filename, c2.filename, "sequential pack stores chunks in same shard");
 
-    let mut bad_c2 = fs::read(donor_pkg.join("data").join(&c2.filename)).unwrap();
-    bad_c2[10] ^= 0xFF; // flip byte in chunk #2!
-    fs::write(paths.partial_data_dir().join(&c2.filename), &bad_c2).unwrap();
+    let donor_pack = fs::read(donor_pkg.join("data").join(&c1.filename)).unwrap();
+    let end_both = (c1.offset + c1.stored_size).max(c2.offset + c2.stored_size) as usize;
+    let mut partial_pack = donor_pack[..end_both].to_vec();
+    partial_pack[c2.offset as usize + 10] ^= 0xFF; // flip 1 byte inside chunk #2's range!
+    fs::write(paths.partial_data_dir().join(&c1.filename), &partial_pack).unwrap();
 
     let mut cp = TransferCheckpoint::new(&plan, tcfg.chunk_size_bytes());
     cp.record_verified_chunk(c1.clone());

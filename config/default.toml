@@ -1,5 +1,6 @@
 # GVault Default Configuration
 # Client-side only. Never store plaintext passwords in this file.
+config_version = 2
 
 [discovery]
 # Maximum time (seconds) to discover SMB servers on the LAN
@@ -47,21 +48,21 @@ max_sampled_files = 48
 prefer_lz4_ratio_margin_percent = 3.0
 
 [transfer]
-# Independent chunk size in MB (candidates: 8, 16, 32; valid range 1..=64)
-chunk_size_mb = 16
+# Independent chunk size in MB (candidates: 16, 32, 64; valid range 1..=64)
+chunk_size_mb = 32
 # Number of parallel compression worker tasks (0 = auto based on CPU cores)
 compression_workers = 0
-# Number of concurrent independent chunk writes to SMB storage
-# (2 balances SMB latency and HDD seek contention; raise to 4+ for SSD destinations)
-transfer_concurrency = 2
+# Number of sequential pack stream writers over SMB
+# (1 matches raw sequential SMB copy speed on HDDs; raise to 2+ for multi-shard SSD targets)
+transfer_concurrency = 1
 # Hard bound on in-flight raw chunk buffers held in memory
 max_buffer_chunks = 6
 # Verification strategy before finalizing .partial/ -> .valv/:
-#   "final_pass" : single sequential BLAKE3 read-back pass at end (recommended)
+#   "final_pass" : single pipelined sequential BLAKE3 read-back pass at end (recommended)
 #   "per_chunk"  : BLAKE3 read-back immediately after each chunk write
 #   "paranoid"   : both per-chunk AND full final sequential pass
 verify_mode = "final_pass"
-# Force synchronous fsync (SMB2 FLUSH) on every staging chunk write.
+# Force synchronous fsync (SMB2 FLUSH) on every chunk write (not needed for pack streaming).
 # Durable sync_all() is always kept on checkpoint.json, manifest.json, and package_info.json.
 sync_per_chunk = false
 # Retry count for transient chunk write/verify errors

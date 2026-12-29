@@ -13,7 +13,7 @@ use crate::compression::CompressionAlgorithm;
 use crate::package::chunk::{is_safe_chunk_filename, ChunkRecord};
 use crate::scanner::analyzer::TransferPlan;
 use crate::utils::filesystem::atomic_write_file;
-use crate::utils::hashing::verify_file_hash;
+use crate::utils::hashing::verify_file_slice_hash;
 
 pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
 
@@ -74,11 +74,14 @@ impl TransferCheckpoint {
             && self.fingerprint == SourceFingerprint::from_plan(plan, chunk_size)
     }
 
-    /// Record a verified chunk, returning `false` if an identical duplicate ID was already recorded.
+    /// Record a verified chunk, returning `false` only if the exact same chunk ID,
+    /// location (`filename`, `offset`), and hashes were already recorded.
     pub fn record_verified_chunk(&mut self, record: ChunkRecord) -> bool {
         self.updated_at = Utc::now();
         if let Some(existing) = self.completed_chunks.get(&record.id) {
-            if existing.stored_blake3 == record.stored_blake3
+            if existing.filename == record.filename
+                && existing.offset == record.offset
+                && existing.stored_blake3 == record.stored_blake3
                 && existing.raw_blake3 == record.raw_blake3
             {
                 return false;
@@ -106,8 +109,8 @@ impl TransferCheckpoint {
     }
 }
 
-/// Strictly verify that a previously checkpointed chunk still exists on disk with
-/// the exact expected byte size and BLAKE3 digest (never trusts write-only history).
+/// Strictly verify that a previously checkpointed chunk still exists inside its pack
+/// (or legacy chunk file) at the exact expected byte range with matching BLAKE3 digest.
 pub fn verify_resumable_chunk(data_dir: &Path, record: &ChunkRecord, expected_raw_blake3: &str) -> bool {
     if !is_safe_chunk_filename(&record.filename) {
         return false;
@@ -115,14 +118,20 @@ pub fn verify_resumable_chunk(data_dir: &Path, record: &ChunkRecord, expected_ra
     if record.raw_blake3 != expected_raw_blake3 {
         return false;
     }
+    let Some(end) = record.offset.checked_add(record.stored_size) else {
+        return false;
+    };
     let chunk_path = data_dir.join(&record.filename);
     let Ok(meta) = fs::metadata(&chunk_path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() != record.stored_size {
+    if !meta.is_file() || meta.len() < end {
         return false;
     }
-    matches!(verify_file_hash(&chunk_path, &record.stored_blake3), Ok(true))
+    matches!(
+        verify_file_slice_hash(&chunk_path, record.offset, record.stored_size, &record.stored_blake3),
+        Ok(true)
+    )
 }
 
 #[cfg(test)]
@@ -140,13 +149,15 @@ mod tests {
 
         let record = ChunkRecord {
             id: 1,
-            filename: "chunk_000001".into(),
+            filename: "pack_000001.gvp".into(),
+            offset: 0,
             algorithm: CompressionAlgorithm::None,
             raw_size: data.len() as u64,
             stored_size: data.len() as u64,
             raw_blake3: digest.clone(),
             stored_blake3: digest.clone(),
         };
+        fs::write(dir.path().join("pack_000001.gvp"), data).unwrap();
 
         assert!(verify_resumable_chunk(dir.path(), &record, &digest));
         // Wrong source hash (game file changed/patched) -> must NOT reuse!
@@ -155,7 +166,7 @@ mod tests {
         // Corrupt a single byte on disk -> must NOT reuse!
         let mut bad = data.to_vec();
         bad[3] ^= 0x01;
-        fs::write(&chunk_path, &bad).unwrap();
+        fs::write(dir.path().join("pack_000001.gvp"), &bad).unwrap();
         assert!(!verify_resumable_chunk(dir.path(), &record, &digest));
     }
 }

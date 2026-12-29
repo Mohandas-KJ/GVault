@@ -131,16 +131,26 @@ fn inspect_completed_entry(package_dir: PathBuf, folder_name: String) -> Library
     };
 
     let data_dir = package_dir.join("data");
+    let mut size_cache: std::collections::BTreeMap<&str, Option<u64>> =
+        std::collections::BTreeMap::new();
     let mut bad_chunks = 0usize;
     for chunk in &manifest.chunks {
         if !is_safe_chunk_filename(&chunk.filename) {
             bad_chunks += 1;
             continue;
         }
-        let chunk_path = data_dir.join(&chunk.filename);
-        match fs::metadata(&chunk_path) {
-            Ok(meta) if meta.is_file() && meta.len() == chunk.stored_size => {}
-            _ => bad_chunks += 1,
+        let file_len = *size_cache.entry(chunk.filename.as_str()).or_insert_with(|| {
+            fs::metadata(data_dir.join(&chunk.filename))
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        });
+        let ok = match (file_len, chunk.offset.checked_add(chunk.stored_size)) {
+            (Some(len), Some(end)) => len >= end,
+            _ => false,
+        };
+        if !ok {
+            bad_chunks += 1;
         }
     }
 

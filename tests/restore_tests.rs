@@ -149,20 +149,21 @@ async fn detects_bitflip_corruption_and_missing_chunk() {
     let vault_dir = tempfile::tempdir().unwrap();
     let pkg_dir = transfer_game(src_dir.path(), vault_dir.path(), CompressionAlgorithm::Zstd).await;
 
-    // Flip 1 single bit inside chunk_000001
-    let c1_path = pkg_dir.join("data/chunk_000001");
-    let mut bytes = fs::read(&c1_path).unwrap();
+    // Flip 1 single bit inside the sequential pack file
+    let manifest = Manifest::load_and_validate(&pkg_dir.join("manifest.json")).unwrap();
+    let pack_path = pkg_dir.join("data").join(&manifest.chunks[0].filename);
+    let mut bytes = fs::read(&pack_path).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x01;
-    fs::write(&c1_path, &bytes).unwrap();
+    fs::write(&pack_path, &bytes).unwrap();
 
     // Both deep verify and restore MUST fail loudly
     assert!(verify_package_deep(&pkg_dir, |_, _| {}).is_err());
     let restore_dir = tempfile::tempdir().unwrap();
     assert!(restore_package(&pkg_dir, restore_dir.path(), &RestoreCancel::new(), |_| {}).is_err());
 
-    // Delete chunk_000001 -> library MUST flag MissingChunks & block restore
-    fs::remove_file(&c1_path).unwrap();
+    // Delete pack shard -> library MUST flag MissingChunks & block restore
+    fs::remove_file(&pack_path).unwrap();
     let lib = scan_vault_library(vault_dir.path());
     assert_eq!(lib.len(), 1);
     assert!(matches!(lib[0].status, LibraryStatus::MissingChunks { .. }));

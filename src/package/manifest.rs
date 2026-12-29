@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::compression::CompressionAlgorithm;
-use crate::package::chunk::{is_safe_chunk_filename, ChunkRecord, FileChunkSlice};
+use crate::package::chunk::{
+    is_pack_filename, is_safe_chunk_filename, ChunkRecord, FileChunkSlice,
+};
 use crate::scanner::enumerator::{validate_relative_path, FileMetadataSnapshot, SymlinkEntry};
 use crate::utils::filesystem::atomic_write_file;
 use crate::VERSION;
@@ -175,16 +177,34 @@ impl Manifest {
             );
         }
 
-        // Validate chunk table (unique IDs, safe filenames, valid hashes)
+        // Validate chunk table (unique IDs, safe filenames, non-overlapping pack ranges, valid hashes)
         let mut chunk_map: BTreeMap<u64, &ChunkRecord> = BTreeMap::new();
-        let mut seen_filenames = HashSet::new();
+        let mut seen_legacy_filenames = HashSet::new();
+        let mut pack_ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
         let mut sum_stored = 0u64;
         for chunk in &self.chunks {
             if !is_safe_chunk_filename(&chunk.filename) {
                 bail!("unsafe chunk filename in manifest: '{}'", chunk.filename);
             }
-            if !seen_filenames.insert(chunk.filename.as_str()) {
-                bail!("duplicate chunk filename in manifest: '{}'", chunk.filename);
+            if is_pack_filename(&chunk.filename) {
+                let end = chunk.offset.checked_add(chunk.stored_size).ok_or_else(|| {
+                    anyhow::anyhow!("pack offset overflow on chunk {}", chunk.id)
+                })?;
+                pack_ranges
+                    .entry(chunk.filename.as_str())
+                    .or_default()
+                    .push((chunk.offset, end));
+            } else {
+                if chunk.offset != 0 {
+                    bail!(
+                        "legacy chunk file '{}' must have offset 0 (found {})",
+                        chunk.filename,
+                        chunk.offset
+                    );
+                }
+                if !seen_legacy_filenames.insert(chunk.filename.as_str()) {
+                    bail!("duplicate chunk filename in manifest: '{}'", chunk.filename);
+                }
             }
             if chunk_map.insert(chunk.id, chunk).is_some() {
                 bail!("duplicate chunk id {} in manifest", chunk.id);
@@ -193,6 +213,20 @@ impl Manifest {
                 bail!("invalid BLAKE3 digest length on chunk {}", chunk.id);
             }
             sum_stored = sum_stored.saturating_add(chunk.stored_size);
+        }
+        // Reject any overlapping byte ranges inside a sequential pack shard
+        for (pack_name, mut ranges) in pack_ranges {
+            ranges.sort_unstable_by_key(|(start, _)| *start);
+            for win in ranges.windows(2) {
+                if win[0].1 > win[1].0 {
+                    bail!(
+                        "overlapping byte ranges in pack '{}' ({} > {})",
+                        pack_name,
+                        win[0].1,
+                        win[1].0
+                    );
+                }
+            }
         }
         if sum_stored != self.total_stored_bytes {
             bail!(
@@ -328,7 +362,8 @@ mod tests {
             }],
             vec![ChunkRecord {
                 id: 1,
-                filename: "chunk_000001".into(),
+                filename: "pack_000001.gvp".into(),
+                offset: 0,
                 algorithm: CompressionAlgorithm::None,
                 raw_size: data.len() as u64,
                 stored_size: data.len() as u64,

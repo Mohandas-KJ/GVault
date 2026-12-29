@@ -58,6 +58,37 @@ pub fn verify_file_hash(path: &Path, expected_hex: &str) -> io::Result<bool> {
     Ok(hasher.finalize() == expected)
 }
 
+/// Stream a specific byte range `[offset, offset + len)` from `path` and verify its BLAKE3 digest.
+pub fn verify_file_slice_hash(
+    path: &Path,
+    offset: u64,
+    len: u64,
+    expected_hex: &str,
+) -> io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    let expected = match blake3::Hash::from_hex(expected_hex) {
+        Ok(h) => h,
+        Err(_) => return Ok(false),
+    };
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF_SIZE.min(len.max(1) as usize)];
+    let mut remaining = len;
+
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+
+    Ok(hasher.finalize() == expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

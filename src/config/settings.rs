@@ -11,10 +11,15 @@ use uuid::Uuid;
 use crate::utils::filesystem::atomic_write_file;
 use crate::DEFAULT_DISCOVERY_TIMEOUT_SECS;
 
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
 /// Top-level client configuration persisted to `<os_config_dir>/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Schema/defaults version; used to safely migrate stale `[transfer]` defaults on upgrade.
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
     pub discovery: DiscoveryConfig,
     pub security: SecurityConfig,
     pub compression: CompressionConfig,
@@ -23,9 +28,14 @@ pub struct Config {
     pub vault: Option<SavedVault>,
 }
 
+fn legacy_config_version() -> u32 {
+    1
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             discovery: DiscoveryConfig::default(),
             security: SecurityConfig::default(),
             compression: CompressionConfig::default(),
@@ -199,9 +209,9 @@ pub struct TransferConfig {
 impl Default for TransferConfig {
     fn default() -> Self {
         Self {
-            chunk_size_mb: 16,
+            chunk_size_mb: 32,
             compression_workers: 0,
-            transfer_concurrency: 2,
+            transfer_concurrency: 1,
             max_buffer_chunks: 6,
             verify_mode: VerifyMode::FinalPass,
             sync_per_chunk: false,
@@ -298,15 +308,42 @@ impl Config {
         Ok((cfg, path))
     }
 
-    /// Load configuration from a specific path.
+    /// Load configuration from a specific path, auto-migrating stale `[transfer]` defaults.
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let parsed: Self = toml::from_str(&raw)
+        let mut parsed: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+
+        // Migrate stale v1 configs (which froze old 8 MB / 4-writer defaults on disk)
+        // while keeping the user's saved vault, security, discovery, and UI settings intact.
+        if parsed.config_version < CURRENT_CONFIG_VERSION {
+            let old_cs = parsed.transfer.chunk_size_mb;
+            let old_conc = parsed.transfer.transfer_concurrency;
+            parsed.transfer = TransferConfig::default();
+            parsed.config_version = CURRENT_CONFIG_VERSION;
+            let _ = parsed.save_to(path);
+            tracing::warn!(
+                "Upgraded config.toml to v{} (chunk_size_mb: {} -> {}, transfer_concurrency: {} -> {})",
+                CURRENT_CONFIG_VERSION,
+                old_cs,
+                parsed.transfer.chunk_size_mb,
+                old_conc,
+                parsed.transfer.transfer_concurrency
+            );
+            eprintln!(
+                "[!] Upgraded stale config.toml to v{} (chunk_size_mb: {} -> {} MB, transfer_concurrency: {} -> {}).",
+                CURRENT_CONFIG_VERSION,
+                old_cs,
+                parsed.transfer.chunk_size_mb,
+                old_conc,
+                parsed.transfer.transfer_concurrency
+            );
+        }
+
         Ok(parsed)
     }
 
@@ -343,7 +380,10 @@ mod tests {
         let path = dir.path().join("config.toml");
 
         let mut cfg = Config::default();
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         assert_eq!(cfg.discovery.timeout_secs, 120);
+        assert_eq!(cfg.transfer.chunk_size_mb, 32);
+        assert_eq!(cfg.transfer.transfer_concurrency, 1);
         assert!(cfg.security.require_encryption);
 
         let vault = SavedVault {
@@ -369,5 +409,40 @@ mod tests {
         assert_eq!(loaded_vault.share, "Storage");
         assert_eq!(loaded_vault.subpath, "VAULT");
         assert_eq!(loaded_vault.vault_uuid, vault.vault_uuid);
+    }
+
+    #[test]
+    fn migrates_stale_v1_transfer_defaults_without_losing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let v_uuid = Uuid::new_v4();
+        let stale_v1 = format!(
+            r#"[security]
+prefer_smb3 = true
+require_encryption = false
+
+[transfer]
+chunk_size_mb = 8
+transfer_concurrency = 4
+max_buffer_chunks = 8
+
+[vault]
+server_name = "DELL-INSPIRON"
+share = "GameV"
+subpath = ""
+unc_path = '\\DELL-INSPIRON\GameV'
+vault_uuid = "{v_uuid}"
+credential_target = "smb:dell-inspiron"
+last_connected = "2026-12-20T12:00:00Z"
+"#
+        );
+        std::fs::write(&path, stale_v1).unwrap();
+
+        let migrated = Config::load_from(&path).unwrap();
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated.transfer.chunk_size_mb, 32);
+        assert_eq!(migrated.transfer.transfer_concurrency, 1);
+        assert!(!migrated.security.require_encryption);
+        assert_eq!(migrated.vault.unwrap().vault_uuid, v_uuid);
     }
 }
