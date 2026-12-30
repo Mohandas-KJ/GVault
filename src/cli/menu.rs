@@ -116,27 +116,30 @@ pub async fn run_phase1(mut theme: Theme, opts: RunOptions) -> Result<Option<Rea
     if !opts.force_discover {
         if let Some(saved) = config.vault.clone() {
             println!();
-            print!("{}", theme.section_header("SAVED VAULT"));
+            print!("{}", theme.section_header("Saved Vault"));
             println!(
                 "  {} {}",
-                theme.dim("Destination:"),
+                theme.dim("path"),
                 theme.paint(&saved.unc_path, Theme::HIGHLIGHT, true)
             );
             println!(
                 "  {} {}",
-                theme.dim("Vault UUID :"),
+                theme.dim("uuid"),
                 theme.dim(&saved.vault_uuid.to_string())
             );
             println!();
-            println!("  {} Connect to saved vault", theme.paint("[1]", Theme::ACCENT, true));
-            println!("  {} Discover SMB servers on LAN", theme.paint("[2]", Theme::ACCENT, true));
-            println!("  {} Enter server manually", theme.paint("[3]", Theme::ACCENT, true));
-            println!("  {} Reset saved configuration", theme.paint("[4]", Theme::ACCENT, true));
-            println!("  {} Quit", theme.paint("[q]", Theme::MUTED, false));
+            println!(
+                "  {} connect   {} discover   {} manual   {} reset   {} quit",
+                theme.paint("[1]", Theme::ACCENT, true),
+                theme.paint("[2]", Theme::ACCENT, true),
+                theme.paint("[3]", Theme::ACCENT, true),
+                theme.paint("[4]", Theme::ACCENT, true),
+                theme.paint("[q]", Theme::MUTED, false),
+            );
             println!();
 
             loop {
-                let choice = prompt_line(theme, "Select > ")?;
+                let choice = prompt_line(theme, "select > ")?;
                 match choice.trim().to_ascii_lowercase().as_str() {
                     "" | "1" => {
                         match connect_saved_vault(theme, &mut config, &config_path, &saved).await {
@@ -322,16 +325,16 @@ async fn discover_servers_interactive(
 
 fn select_server_menu(theme: Theme, servers: &[DiscoveredServer]) -> Result<MenuChoice> {
     println!();
-    print!("{}", theme.section_header("AVAILABLE SMB SERVERS"));
+    print!("{}", theme.section_header("Servers"));
 
     if servers.is_empty() {
         println!(
-            "  {} No SMB servers responded automatically on this network.",
+            "  {} no SMB hosts found on LAN",
             theme.badge_warn()
         );
         println!(
             "{}",
-            theme.dim("    Tip: verify File & Printer Sharing / TCP 445 is allowed on the target PC.")
+            theme.dim("  verify SMB / TCP 445 is reachable on the target host")
         );
     } else {
         for (i, srv) in servers.iter().enumerate() {
@@ -339,7 +342,7 @@ fn select_server_menu(theme: Theme, servers: &[DiscoveredServer]) -> Result<Menu
             let ip_part = if name == srv.ip.to_string() {
                 String::new()
             } else {
-                format!(" ({})", srv.ip)
+                format!("  {}", srv.ip)
             };
             let ll = if srv.is_link_local {
                 format!(" {}", theme.paint("[link-local]", Theme::WARNING, false))
@@ -347,24 +350,27 @@ fn select_server_menu(theme: Theme, servers: &[DiscoveredServer]) -> Result<Menu
                 String::new()
             };
             println!(
-                "  {} {}{}{} {}",
+                "  {} {}{}{}  {}",
                 theme.paint(&format!("[{}]", i + 1), Theme::ACCENT, true),
                 theme.paint(&name, Theme::HIGHLIGHT, true),
                 theme.dim(&ip_part),
                 ll,
-                theme.dim(&format!("[{}]", srv.sources_summary())),
+                theme.dim(&srv.sources_summary()),
             );
         }
     }
 
     println!();
-    println!("  {} Enter server manually", theme.paint("[m]", Theme::ACCENT, false));
-    println!("  {} Rescan LAN", theme.paint("[r]", Theme::ACCENT, false));
-    println!("  {} Quit", theme.paint("[q]", Theme::MUTED, false));
+    println!(
+        "  {} manual   {} rescan   {} quit",
+        theme.paint("[m]", Theme::ACCENT, false),
+        theme.paint("[r]", Theme::ACCENT, false),
+        theme.paint("[q]", Theme::MUTED, false),
+    );
     println!();
 
     loop {
-        let input = prompt_line(theme, "Select server > ")?;
+        let input = prompt_line(theme, "server > ")?;
         let trimmed = input.trim();
         match trimmed.to_ascii_lowercase().as_str() {
             "m" | "manual" => return Ok(MenuChoice::Manual),
@@ -417,7 +423,7 @@ async fn setup_selected_server(
 ) -> Result<Option<ReadyVault>> {
     let host = server.connect_host();
     println!();
-    print!("{}", theme.section_header("SESSION & DESTINATION"));
+    print!("{}", theme.section_header("Session"));
     println!(
         "  {} {} {}",
         theme.badge_info(),
@@ -568,7 +574,7 @@ async fn connect_saved_vault(
     saved: &SavedVault,
 ) -> Result<Option<ReadyVault>> {
     println!();
-    print!("{}", theme.section_header("CONNECTING TO VAULT"));
+    print!("{}", theme.section_header("Connect"));
     println!(
         "  {} Connecting to {}...",
         theme.badge_info(),
@@ -938,41 +944,22 @@ fn print_security_status(theme: Theme, sec: &SmbSecurityInfo) {
 
 fn print_ready_summary(theme: Theme, ready: &ReadyVault) {
     println!();
-    print!("{}", theme.section_header("VAULT INITIALIZED"));
     println!(
-        "  {} {}",
-        theme.dim("Server     :"),
-        theme.paint(&ready.vault.server_name, Theme::HIGHLIGHT, true)
-    );
-    if let Some(ip) = &ready.vault.server_ip {
-        println!("  {} {}", theme.dim("Address    :"), ip);
-    }
-    println!(
-        "  {} {}",
-        theme.dim("Vault Path :"),
-        theme.paint(&ready.vault.unc_path, Theme::PRIMARY, true)
-    );
-    println!(
-        "  {} {}",
-        theme.dim("Vault UUID :"),
-        ready.marker.vault_uuid
-    );
-    println!(
-        "  {} {}",
-        theme.dim("Security   :"),
+        "  {} connected to {} ({})",
+        theme.badge_ok(),
+        theme.paint(&ready.vault.unc_path, Theme::HIGHLIGHT, true),
         ready.security.summary()
     );
     println!(
-        "  {} {}",
-        theme.dim("Config     :"),
+        "      {} {}",
+        theme.dim("uuid"),
+        theme.dim(&ready.marker.vault_uuid.to_string())
+    );
+    println!(
+        "      {} {}",
+        theme.dim("cfg "),
         theme.dim(&ready.config_path.display().to_string())
     );
-    println!("{}", theme.divider());
-    println!(
-        "  {} Phase 1 complete. Ready for file analysis & transfer planning (Phase 2).",
-        theme.badge_ok()
-    );
-    println!();
 }
 
 /// Interactive Phase 2 workflow:
@@ -985,21 +972,20 @@ pub async fn run_phase2(
     preset_source: Option<std::path::PathBuf>,
 ) -> Result<Option<TransferPlan>> {
     println!();
-    print!("{}", theme.section_header("PHASE 2 — SOURCE & COMPRESSION"));
+    print!("{}", theme.section_header("Archive"));
 
     let game_name = match preset_game {
         Some(g) if !g.trim().is_empty() => {
             println!(
                 "  {} {} {}",
-                theme.dim("Game / Project:"),
+                theme.dim("name  "),
                 theme.paint(g.trim(), Theme::HIGHLIGHT, true),
-                theme.dim(&format!("(package: {}.valv)", sanitize_package_name(&g)))
+                theme.dim(&format!("({}.valv)", sanitize_package_name(&g)))
             );
             g.trim().to_string()
         }
         _ => loop {
-            println!("  {} Enter Game Name:", theme.badge_info());
-            let name = prompt_line(theme, "  > ")?;
+            let name = prompt_line(theme, "name > ")?;
             let trimmed = name.trim();
             if trimmed.eq_ignore_ascii_case("q") {
                 return Ok(None);
@@ -1007,7 +993,7 @@ pub async fn run_phase2(
             if !trimmed.is_empty() {
                 break trimmed.to_string();
             }
-            println!("  {} Game name cannot be empty.", theme.badge_warn());
+            println!("  {} name cannot be empty", theme.badge_warn());
         },
     };
 
@@ -1015,15 +1001,13 @@ pub async fn run_phase2(
         Some(p) => {
             println!(
                 "  {} {}",
-                theme.dim("Source Dir    :"),
+                theme.dim("source"),
                 theme.paint(&p.display().to_string(), Theme::HIGHLIGHT, true)
             );
             p
         }
         None => loop {
-            println!();
-            println!("  {} Enter Source Location (read-only scan):", theme.badge_info());
-            let raw = prompt_line(theme, "  > ")?;
+            let raw = prompt_line(theme, "source > ")?;
             let trimmed = raw.trim().trim_matches('"');
             if trimmed.eq_ignore_ascii_case("q") {
                 return Ok(None);
@@ -1033,7 +1017,7 @@ pub async fn run_phase2(
                 break p;
             }
             println!(
-                "  {} Directory does not exist or is not a folder: {}",
+                "  {} not a directory: {}",
                 theme.badge_warn(),
                 trimmed
             );
@@ -1041,10 +1025,7 @@ pub async fn run_phase2(
     };
 
     println!();
-    println!(
-        "  {} Scanning directory tree (strictly read-only — source files are never modified)...",
-        theme.badge_info()
-    );
+    println!("{}", theme.dim("  scanning source (read-only)..."));
 
     let comp_cfg = config.compression.clone();
     let src_owned = source_path.clone();
@@ -1234,138 +1215,100 @@ fn select_compression_strategy(
     let rec = &analysis.recommendation;
 
     println!();
-    print!("{}", theme.section_header("COMPRESSION ANALYSIS (ESTIMATES)"));
-    println!(
-        "  {} {}",
-        theme.dim("Original Size:"),
-        theme.paint(&format_bytes(est.original_bytes), Theme::HIGHLIGHT, true)
-    );
+    print!("{}", theme.section_header("Compression"));
     println!(
         "{}",
-        theme.dim("  Note: Final sizes are estimates based on representative sampling.")
+        theme.dim(&format!(
+            "  estimated from {} sampled across {} files (source {})",
+            format_bytes(est.bytes_sampled),
+            est.files_sampled,
+            format_bytes(est.original_bytes)
+        ))
     );
     println!();
 
-    let border = "+--------------+-------------+-------------+-----------+";
-    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+    let rule = "  ──────────  ───────────  ───────────  ────────  ────────";
     println!(
-        "  {} {:<12} {} {:>11} {} {:>11} {} {:>9} {}",
-        theme.paint("|", Theme::BEVEL, false),
-        theme.paint("Technology", Theme::ACCENT, true),
-        theme.paint("|", Theme::BEVEL, false),
-        theme.paint("Est. Saved", Theme::ACCENT, true),
-        theme.paint("|", Theme::BEVEL, false),
-        theme.paint("Est. Final", Theme::ACCENT, true),
-        theme.paint("|", Theme::BEVEL, false),
-        theme.paint("Savings", Theme::ACCENT, true),
-        theme.paint("|", Theme::BEVEL, false),
+        "  {:<10}  {:>11}  {:>11}  {:>8}  {:>8}",
+        theme.paint("algorithm", Theme::ACCENT, true),
+        theme.paint("est. saved", Theme::ACCENT, true),
+        theme.paint("est. final", Theme::ACCENT, true),
+        theme.paint("ratio", Theme::ACCENT, true),
+        theme.paint("1t rate", Theme::ACCENT, true),
     );
-    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+    println!("{}", theme.paint(rule, Theme::BEVEL, false));
 
-    let z_tag = if rec.algorithm == CompressionAlgorithm::Zstd {
-        format!("  {}", theme.paint("← RECOMMENDED", Theme::PRIMARY, true))
+    let z_name = if rec.algorithm == CompressionAlgorithm::Zstd {
+        theme.paint("zstd*     ", Theme::PRIMARY, true)
     } else {
-        String::new()
+        "zstd      ".to_string()
     };
-    let l_tag = if rec.algorithm == CompressionAlgorithm::Lz4 {
-        format!("  {}", theme.paint("← RECOMMENDED", Theme::PRIMARY, true))
+    let l_name = if rec.algorithm == CompressionAlgorithm::Lz4 {
+        theme.paint("lz4*      ", Theme::PRIMARY, true)
     } else {
-        String::new()
+        "lz4       ".to_string()
     };
 
     println!(
-        "  {} {:<12} {} {:>11} {} {:>11} {} {:>8.1}% {}{}",
-        theme.paint("|", Theme::BEVEL, false),
-        "Zstandard",
-        theme.paint("|", Theme::BEVEL, false),
+        "  {}  {:>11}  {:>11}  {:>7.1}%  {:>5.0} MB/s",
+        z_name,
         format_bytes(est.zstd.estimated_savings_bytes),
-        theme.paint("|", Theme::BEVEL, false),
         format_bytes(est.zstd.estimated_final_bytes),
-        theme.paint("|", Theme::BEVEL, false),
         est.zstd.savings_percent,
-        theme.paint("|", Theme::BEVEL, false),
-        z_tag
+        est.zstd.measured_speed_mbps,
     );
     println!(
-        "  {} {:<12} {} {:>11} {} {:>11} {} {:>8.1}% {}{}",
-        theme.paint("|", Theme::BEVEL, false),
-        "LZ4",
-        theme.paint("|", Theme::BEVEL, false),
+        "  {}  {:>11}  {:>11}  {:>7.1}%  {:>5.0} MB/s",
+        l_name,
         format_bytes(est.lz4.estimated_savings_bytes),
-        theme.paint("|", Theme::BEVEL, false),
         format_bytes(est.lz4.estimated_final_bytes),
-        theme.paint("|", Theme::BEVEL, false),
         est.lz4.savings_percent,
-        theme.paint("|", Theme::BEVEL, false),
-        l_tag
+        est.lz4.measured_speed_mbps,
     );
-    println!("  {}", theme.paint(border, Theme::BEVEL, false));
+    println!(
+        "  {:<10}  {:>11}  {:>11}  {:>7.1}%  {:>8}",
+        "none",
+        "0 B",
+        format_bytes(est.original_bytes),
+        0.0,
+        "--",
+    );
     println!();
 
-    // Per PLAN.md 4.3 & 2.4: skip the menu when compression is not recommended!
     if rec.skip_menu {
         println!(
-            "  {} Recommended: {}",
+            "  {} using {} ({})",
             theme.badge_info(),
-            theme.paint("Direct Transfer", Theme::PRIMARY, true)
-        );
-        println!("    {}", theme.dim(&rec.reason));
-        println!(
-            "    {}",
-            theme.dim("Skipping compression selection menu and proceeding directly.")
+            theme.paint("direct transfer", Theme::PRIMARY, true),
+            theme.dim(&rec.reason)
         );
         return Ok(CompressionAlgorithm::None);
     }
 
     println!(
-        "  {} Recommended: {}",
+        "  {} recommended: {}  {}",
         theme.badge_ok(),
-        theme.paint(rec.algorithm.display_name(), Theme::PRIMARY, true)
+        theme.paint(rec.algorithm.short_label(), Theme::PRIMARY, true),
+        theme.dim(&format!("({} threads)", rec.effective_cores))
     );
-    println!("    {}", theme.dim(&rec.reason));
     println!(
-        "    {}",
-        theme.dim(&format!(
-            "Measured speed (1 thread): Zstd ~{:.0} MB/s  |  LZ4 ~{:.0} MB/s  |  Cores used: {}",
-            est.zstd.measured_speed_mbps, est.lz4.measured_speed_mbps, rec.effective_cores
-        ))
-    );
-    println!();
-
-    let rec_badge = |algo: CompressionAlgorithm| {
-        if rec.algorithm == algo {
-            format!(" {}", theme.paint("[Recommended]", Theme::PRIMARY, true))
-        } else {
-            String::new()
-        }
-    };
-
-    println!(
-        "  {} Zstandard (level {}){}",
+        "  {} zstd (l{})   {} lz4   {} none   {}",
         theme.paint("[1]", Theme::ACCENT, true),
         est.zstd_level,
-        rec_badge(CompressionAlgorithm::Zstd)
-    );
-    println!(
-        "  {} LZ4 (high-speed){}",
         theme.paint("[2]", Theme::ACCENT, true),
-        rec_badge(CompressionAlgorithm::Lz4)
-    );
-    println!(
-        "  {} Direct Transfer (no compression){}",
         theme.paint("[3]", Theme::ACCENT, true),
-        rec_badge(CompressionAlgorithm::None)
+        theme.dim(&format!("[enter: {}]", rec.algorithm.short_label()))
     );
     println!();
 
     loop {
-        let choice = prompt_line(theme, "Select > ")?;
+        let choice = prompt_line(theme, "select > ")?;
         match choice.trim() {
             "" => return Ok(rec.algorithm),
             "1" => return Ok(CompressionAlgorithm::Zstd),
             "2" => return Ok(CompressionAlgorithm::Lz4),
             "3" => return Ok(CompressionAlgorithm::None),
-            _ => println!("  {} Enter 1, 2, or 3 (Enter accepts recommended).", theme.badge_warn()),
+            _ => println!("  {} enter 1, 2, or 3", theme.badge_warn()),
         }
     }
 }
@@ -1378,41 +1321,16 @@ fn print_transfer_plan_summary(theme: Theme, plan: &TransferPlan) {
     };
 
     println!();
-    print!("{}", theme.section_header("TRANSFER PLAN READY"));
     println!(
-        "  {} {}",
-        theme.dim("Game         :"),
-        theme.paint(&plan.game_name, Theme::HIGHLIGHT, true)
-    );
-    println!(
-        "  {} {}",
-        theme.dim("Package Name :"),
-        theme.paint(&format!("{}.valv", plan.package_name), Theme::ACCENT, true)
-    );
-    println!(
-        "  {} {}",
-        theme.dim("Source       :"),
-        plan.snapshot.root_path.display()
-    );
-    println!(
-        "  {} {} across {} file(s) ({} empty dir(s))",
-        theme.dim("Inventory    :"),
+        "  {} {}.valv  |  {} ({} files, {} empty dirs)  |  {} -> ~{}",
+        theme.badge_info(),
+        theme.paint(&plan.package_name, Theme::HIGHLIGHT, true),
         format_bytes(plan.snapshot.total_bytes),
         plan.snapshot.file_count(),
-        plan.snapshot.empty_dirs.len()
-    );
-    println!(
-        "  {} {} (est. final: {})",
-        theme.dim("Strategy     :"),
-        theme.paint(plan.strategy.algorithm.display_name(), Theme::PRIMARY, true),
+        plan.snapshot.empty_dirs.len(),
+        plan.strategy.algorithm.short_label(),
         format_bytes(est_final)
     );
-    println!("{}", theme.divider());
-    println!(
-        "  {} Phase 2 complete. Source untouched; plan ready for streaming transfer (Phase 3).",
-        theme.badge_ok()
-    );
-    println!();
 }
 
 /// Interactive Phase 3 streaming transfer workflow.
@@ -1428,7 +1346,7 @@ pub async fn run_phase3(
     plan: &TransferPlan,
 ) -> Result<Option<TransferResult>> {
     println!();
-    print!("{}", theme.section_header("PHASE 3 — STREAMING TRANSFER"));
+    print!("{}", theme.section_header("Transfer"));
 
     let target_display = vault_root.join(format!("{}.valv", plan.package_name));
     let mut resume_cp = None;
@@ -1495,14 +1413,13 @@ pub async fn run_phase3(
     }
 
     println!(
-        "  {} {} -> {}",
-        theme.dim("Target       :"),
-        theme.paint(&plan.game_name, Theme::HIGHLIGHT, true),
-        theme.paint(&target_display.display().to_string(), Theme::ACCENT, true)
+        "  {} {}",
+        theme.dim("target  "),
+        theme.paint(&target_display.display().to_string(), Theme::HIGHLIGHT, true)
     );
     println!(
-        "  {} {} chunks of {} MB  |  {} compression workers  |  {} parallel writes  |  verify: {}{}",
-        theme.dim("Pipeline     :"),
+        "  {} {} chunks x {} MiB  |  {} workers  |  {} stream{}  |  verify: {}{}",
+        theme.dim("config  "),
         crate::transfer::sender::expected_chunk_count(
             plan.snapshot.total_bytes,
             config.transfer.chunk_size_bytes()
@@ -1510,16 +1427,13 @@ pub async fn run_phase3(
         config.transfer.chunk_size_mb.clamp(1, 64),
         config.transfer.effective_compression_workers(),
         config.transfer.transfer_concurrency.max(1),
+        if config.transfer.transfer_concurrency.max(1) == 1 { "" } else { "s" },
         config.transfer.verify_mode.label(),
         if config.transfer.sync_per_chunk { " + sync" } else { "" }
     );
-    println!(
-        "{}",
-        theme.dim("  Tip: Press Ctrl+C anytime to pause cleanly — verified chunks are saved for resume.")
-    );
     println!();
 
-    if !confirm_default_yes(theme, "Start streaming transfer now?")? {
+    if !confirm_default_yes(theme, "start transfer?")? {
         return Ok(None);
     }
 
@@ -1617,16 +1531,36 @@ pub async fn run_phase3(
             };
 
             println!();
-            print!("{}", theme.section_header("TRANSFER VERIFIED & FINALIZED"));
             println!(
-                "  {} {}",
-                theme.dim("Package Path :"),
-                theme.paint(&package_dir.display().to_string(), Theme::PRIMARY, true)
+                "  {} transfer finished in {:.2}s (write {:.2}s, verify [{}] {:.2}s)",
+                theme.badge_ok(),
+                elapsed.as_secs_f32(),
+                transfer_elapsed.as_secs_f32(),
+                verify_mode.label(),
+                verify_elapsed.as_secs_f32()
             );
-            println!("  {} {}", theme.dim("Package UUID :"), package_uuid);
             println!(
-                "  {} {} file(s) across {} verified chunk(s){}",
-                theme.dim("Stored       :"),
+                "      {} {}",
+                theme.dim("path  "),
+                theme.paint(&package_dir.display().to_string(), Theme::HIGHLIGHT, true)
+            );
+            println!("      {} {}", theme.dim("uuid  "), package_uuid);
+            println!(
+                "      {} {} -> {} ({:.1}% saved)",
+                theme.dim("size  "),
+                format_bytes(total_raw_bytes),
+                format_bytes(total_stored_bytes),
+                saved_pct
+            );
+            println!(
+                "      {} {:.1} MB/s wire, {:.1} MB/s raw",
+                theme.dim("rate  "),
+                avg_wire_mbps,
+                avg_raw_mbps
+            );
+            println!(
+                "      {} {} files, {} chunks{}",
+                theme.dim("items "),
                 total_files,
                 total_chunks,
                 if resumed_chunks > 0 {
@@ -1634,33 +1568,6 @@ pub async fn run_phase3(
                 } else {
                     String::new()
                 }
-            );
-            println!(
-                "  {} {} -> {} (saved {}, {:.1}%)",
-                theme.dim("Size         :"),
-                format_bytes(total_raw_bytes),
-                theme.paint(&format_bytes(total_stored_bytes), Theme::HIGHLIGHT, true),
-                format_bytes(saved_bytes),
-                saved_pct
-            );
-            println!(
-                "  {} {:.2}s total (transfer: {:.2}s | final verify [{}]: {:.2}s)",
-                theme.dim("Timing       :"),
-                elapsed.as_secs_f32(),
-                transfer_elapsed.as_secs_f32(),
-                verify_mode.label(),
-                verify_elapsed.as_secs_f32()
-            );
-            println!(
-                "  {} {:.1} MB/s raw avg  |  {:.1} MB/s wire avg",
-                theme.dim("Throughput   :"),
-                avg_raw_mbps,
-                avg_wire_mbps
-            );
-            println!("{}", theme.divider());
-            println!(
-                "  {} Integrity verified (BLAKE3). Original source directory was NOT modified or deleted.",
-                theme.badge_ok()
             );
             println!();
             Ok(Some(res.clone()))
@@ -1702,22 +1609,16 @@ pub async fn run_vault_action_menu(
 
     loop {
         println!();
-        print!("{}", theme.section_header("VAULT ACTIONS"));
+        print!("{}", theme.section_header("Vault"));
         println!(
-            "  {} Transfer a game / directory to Vault",
-            theme.paint("[1]", Theme::ACCENT, true)
-        );
-        println!(
-            "  {} Browse Vault Library & Restore / Verify",
-            theme.paint("[2]", Theme::ACCENT, true)
-        );
-        println!(
-            "  {} Quit",
-            theme.paint("[q]", Theme::MUTED, false)
+            "  {} archive directory   {} library & restore   {} quit",
+            theme.paint("[1]", Theme::ACCENT, true),
+            theme.paint("[2]", Theme::ACCENT, true),
+            theme.paint("[q]", Theme::MUTED, false),
         );
         println!();
 
-        let choice = prompt_line(theme, "Select > ")?;
+        let choice = prompt_line(theme, "select > ")?;
         match choice.trim().to_ascii_lowercase().as_str() {
             "1" => {
                 if let Some(plan) =
@@ -1746,44 +1647,32 @@ pub async fn run_vault_action_menu(
 pub async fn run_phase4_library(theme: Theme, vault_root: &Path) -> Result<()> {
     loop {
         println!();
-        print!("{}", theme.section_header("VAULT LIBRARY"));
+        print!("{}", theme.section_header("Library"));
         println!(
             "  {} {}",
-            theme.dim("Vault:"),
+            theme.dim("root"),
             theme.paint(&vault_root.display().to_string(), Theme::HIGHLIGHT, true)
         );
         println!();
 
         let entries = scan_vault_library(vault_root);
         if entries.is_empty() {
-            println!(
-                "  {} No packages found in this vault yet.",
-                theme.badge_info()
-            );
+            println!("  {} no packages found", theme.badge_info());
             return Ok(());
         }
 
-        let border = "+-----+----------------------+------------+------------+--------------+------------+------------------+";
-        println!("  {}", theme.paint(border, Theme::BEVEL, false));
+        let rule = "  ───  ────────────────────  ──────────  ──────────  ────────────  ──────────  ────────────────";
         println!(
-            "  {} {:>3} {} {:<20} {} {:>10} {} {:>10} {} {:<12} {} {:<10} {} {:<16} {}",
-            theme.paint("|", Theme::BEVEL, false),
+            "  {:>3}  {:<20}  {:>10}  {:>10}  {:<12}  {:<10}  {:<16}",
             theme.paint("#", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Package", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Original", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Stored", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Compression", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Created", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
-            theme.paint("Status", Theme::ACCENT, true),
-            theme.paint("|", Theme::BEVEL, false),
+            theme.paint("package", Theme::ACCENT, true),
+            theme.paint("original", Theme::ACCENT, true),
+            theme.paint("stored", Theme::ACCENT, true),
+            theme.paint("codec", Theme::ACCENT, true),
+            theme.paint("created", Theme::ACCENT, true),
+            theme.paint("status", Theme::ACCENT, true),
         );
-        println!("  {}", theme.paint(border, Theme::BEVEL, false));
+        println!("{}", theme.paint(rule, Theme::BEVEL, false));
 
         for (i, entry) in entries.iter().enumerate() {
             let name = truncate_col(&entry.display_name, 20);
@@ -1799,13 +1688,13 @@ pub async fn run_phase4_library(theme: Theme, vault_root: &Path) -> Result<()> {
             };
             let algo = entry
                 .algorithm
-                .map(|a| a.display_name().to_string())
+                .map(|a| a.short_label().to_string())
                 .unwrap_or_else(|| "-".to_string());
             let created = entry
                 .created_at
                 .map(|d| d.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| "-".to_string());
-            let status_raw = truncate_col(&entry.status.label(), 16);
+            let status_raw = truncate_col(&entry.status.label().to_ascii_lowercase(), 16);
             let status_color = match entry.status {
                 LibraryStatus::Verified => Theme::SUCCESS,
                 LibraryStatus::IncompletePartial { .. } => Theme::WARNING,
@@ -1815,32 +1704,25 @@ pub async fn run_phase4_library(theme: Theme, vault_root: &Path) -> Result<()> {
             };
 
             println!(
-                "  {} {:>3} {} {:<20} {} {:>10} {} {:>10} {} {:<12} {} {:<10} {} {}{} {}",
-                theme.paint("|", Theme::BEVEL, false),
+                "  {:>3}  {:<20}  {:>10}  {:>10}  {:<12}  {:<10}  {}",
                 i + 1,
-                theme.paint("|", Theme::BEVEL, false),
                 name,
-                theme.paint("|", Theme::BEVEL, false),
                 orig,
-                theme.paint("|", Theme::BEVEL, false),
                 stored,
-                theme.paint("|", Theme::BEVEL, false),
                 truncate_col(&algo, 12),
-                theme.paint("|", Theme::BEVEL, false),
                 created,
-                theme.paint("|", Theme::BEVEL, false),
                 theme.paint(&format!("{:<16}", status_raw), status_color, false),
-                "",
-                theme.paint("|", Theme::BEVEL, false),
             );
         }
-        println!("  {}", theme.paint(border, Theme::BEVEL, false));
         println!();
-        println!("  {} Refresh library", theme.paint("[r]", Theme::ACCENT, false));
-        println!("  {} Back", theme.paint("[b]", Theme::MUTED, false));
+        println!(
+            "  {} refresh   {} back",
+            theme.paint("[r]", Theme::ACCENT, false),
+            theme.paint("[b]", Theme::MUTED, false),
+        );
         println!();
 
-        let input = prompt_line(theme, "Select package # > ")?;
+        let input = prompt_line(theme, "package > ")?;
         let trimmed = input.trim();
         match trimmed.to_ascii_lowercase().as_str() {
             "r" => continue,
@@ -1874,7 +1756,7 @@ async fn handle_library_entry(theme: Theme, entry: &LibraryEntry) -> Result<()> 
     match &entry.status {
         LibraryStatus::IncompletePartial { saved_chunks } => {
             println!(
-                "  {} Incomplete transfer ({} saved chunks). Resume it via Transfer (Phase 3) before restoring.",
+                "  {} incomplete transfer ({} chunks saved) — resume via archive to complete",
                 theme.badge_warn(),
                 saved_chunks
             );
@@ -1916,16 +1798,25 @@ async fn handle_library_entry(theme: Theme, entry: &LibraryEntry) -> Result<()> 
 
     println!();
     if entry.status.is_restorable() {
-        println!("  {} Restore package to local directory", theme.paint("[1]", Theme::ACCENT, true));
+        println!(
+            "  {} restore   {} verify   {} back",
+            theme.paint("[1]", Theme::ACCENT, true),
+            theme.paint("[2]", Theme::ACCENT, true),
+            theme.paint("[b]", Theme::MUTED, false),
+        );
+    } else {
+        println!(
+            "  {} verify   {} back",
+            theme.paint("[2]", Theme::ACCENT, true),
+            theme.paint("[b]", Theme::MUTED, false),
+        );
     }
-    println!("  {} Deep verify integrity (read-only BLAKE3 + decompress)", theme.paint("[2]", Theme::ACCENT, true));
-    println!("  {} Back", theme.paint("[b]", Theme::MUTED, false));
     println!();
 
-    match prompt_line(theme, "Select > ")?.trim().to_ascii_lowercase().as_str() {
+    match prompt_line(theme, "select > ")?.trim().to_ascii_lowercase().as_str() {
         "1" if entry.status.is_restorable() => {
             let dest = loop {
-                let raw = prompt_line(theme, "Enter Restore Destination > ")?;
+                let raw = prompt_line(theme, "destination > ")?;
                 let trimmed = raw.trim().trim_matches('"');
                 if trimmed.eq_ignore_ascii_case("q") || trimmed.is_empty() {
                     return Ok(());
@@ -1946,15 +1837,15 @@ pub async fn run_phase4_restore(
     dest_dir: &Path,
 ) -> Result<()> {
     println!();
-    print!("{}", theme.section_header("PHASE 4 — RESTORE PACKAGE"));
+    print!("{}", theme.section_header("Restore"));
     println!(
         "  {} {}",
-        theme.dim("Package     :"),
+        theme.dim("from"),
         theme.paint(&package_dir.display().to_string(), Theme::ACCENT, true)
     );
     println!(
         "  {} {}",
-        theme.dim("Destination :"),
+        theme.dim("to  "),
         theme.paint(&dest_dir.display().to_string(), Theme::HIGHLIGHT, true)
     );
 
@@ -2053,49 +1944,39 @@ pub async fn run_phase4_restore(
     };
 
     println!();
-    print!("{}", theme.section_header("RESTORE VERIFIED"));
     println!(
-        "  {} {}",
-        theme.dim("Game        :"),
-        theme.paint(&res.game_name, Theme::HIGHLIGHT, true)
-    );
-    println!(
-        "  {} {}",
-        theme.dim("Restored To :"),
-        theme.paint(&res.dest_dir.display().to_string(), Theme::PRIMARY, true)
-    );
-    println!(
-        "  {} {} file(s), {} empty dir(s), {} chunk(s) verified",
-        theme.dim("Contents    :"),
-        res.files_restored,
-        res.empty_dirs_restored,
-        res.chunks_verified
-    );
-    println!(
-        "  {} {:.2}s total (extract: {:.2}s | file verify: {:.2}s)",
-        theme.dim("Timing      :"),
+        "  {} restored {} in {:.2}s (extract {:.2}s, verify {:.2}s)",
+        theme.badge_ok(),
+        theme.paint(&res.game_name, Theme::HIGHLIGHT, true),
         res.elapsed.as_secs_f32(),
         res.restore_elapsed.as_secs_f32(),
         res.verify_elapsed.as_secs_f32()
     );
     println!(
-        "  {} {:.1} MB/s raw avg  |  {:.1} MB/s wire avg",
-        theme.dim("Throughput  :"),
-        avg_raw_mbps,
-        avg_wire_mbps
+        "      {} {}",
+        theme.dim("dest  "),
+        theme.paint(&res.dest_dir.display().to_string(), Theme::PRIMARY, true)
+    );
+    println!(
+        "      {} {} files, {} empty dirs, {} chunks",
+        theme.dim("items "),
+        res.files_restored,
+        res.empty_dirs_restored,
+        res.chunks_verified
+    );
+    println!(
+        "      {} {:.1} MB/s wire, {:.1} MB/s raw",
+        theme.dim("rate  "),
+        avg_wire_mbps,
+        avg_raw_mbps
     );
     if res.symlinks_noted > 0 {
         println!(
-            "  {} {} symlink(s)/junction(s) were noted in manifest and skipped for safety.",
+            "  {} {} symlink(s)/junction(s) skipped (not recreated)",
             theme.badge_warn(),
             res.symlinks_noted
         );
     }
-    println!("{}", theme.divider());
-    println!(
-        "  {} Every chunk and restored file passed BLAKE3 verification. Vault package untouched.",
-        theme.badge_ok()
-    );
     println!();
     Ok(())
 }
@@ -2103,10 +1984,10 @@ pub async fn run_phase4_restore(
 /// Read-only deep integrity audit of a finalized `.valv/` package.
 pub async fn run_phase4_verify(theme: Theme, package_dir: &Path) -> Result<()> {
     println!();
-    print!("{}", theme.section_header("DEEP INTEGRITY AUDIT"));
+    print!("{}", theme.section_header("Verify"));
     println!(
         "  {} {}",
-        theme.dim("Package:"),
+        theme.dim("pkg "),
         theme.paint(&package_dir.display().to_string(), Theme::ACCENT, true)
     );
 

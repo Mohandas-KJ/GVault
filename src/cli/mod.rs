@@ -105,16 +105,13 @@ impl Theme {
     }
 
     pub fn section_header(&self, title: &str) -> String {
-        let rule_len = BANNER_WIDTH.saturating_sub(title.chars().count() + 4);
-        let rule = "─".repeat(rule_len);
         if !self.color_enabled {
-            return format!("┌─ {} {}\n", title, rule);
+            return format!(":: {}\n", title);
         }
         format!(
-            "{} {} {}\n",
-            self.paint("┌─", Self::BEVEL, false),
-            self.paint(title, Self::ACCENT, true),
-            self.paint(&rule, Self::BEVEL, false),
+            "{} {}\n",
+            self.paint("::", Self::ACCENT, true),
+            self.paint(title, Self::HIGHLIGHT, true),
         )
     }
 
@@ -123,19 +120,19 @@ impl Theme {
     }
 
     pub fn badge_ok(&self) -> String {
-        self.paint("[+]", Self::SUCCESS, true)
+        self.paint("ok:", Self::SUCCESS, true)
     }
 
     pub fn badge_info(&self) -> String {
-        self.paint("[*]", Self::ACCENT, true)
+        self.paint("::", Self::ACCENT, true)
     }
 
     pub fn badge_warn(&self) -> String {
-        self.paint("[!]", Self::WARNING, true)
+        self.paint("warn:", Self::WARNING, true)
     }
 
     pub fn badge_err(&self) -> String {
-        self.paint("[x]", Self::ERROR, true)
+        self.paint("err:", Self::ERROR, true)
     }
 
     /// Render the exact `Banner.txt` art with hackerish truecolor shading and

@@ -36,27 +36,27 @@ struct Args {
     #[arg(long)]
     reset: bool,
 
-    /// Run Phase 2 (and optional Phase 3 with `--dest`) directly on a local directory
+    /// Run compression analysis (and transfer when `--dest` is set) on a directory
     #[arg(long, value_name = "DIR")]
     analyze: Option<PathBuf>,
 
-    /// Browse an existing vault library (local folder or SMB path)
+    /// Browse an existing vault library (local path or SMB share)
     #[arg(long, value_name = "VAULT_DIR")]
     library: Option<PathBuf>,
 
-    /// Restore a finalized `.valv/` package directory (requires `--dest`)
+    /// Restore a `.valv` package directory (requires `--dest`)
     #[arg(long, value_name = "PACKAGE_DIR")]
     restore: Option<PathBuf>,
 
-    /// Run a read-only deep BLAKE3 + decompression audit on a `.valv/` package
+    /// Run a read-only integrity audit on a `.valv` package
     #[arg(long, value_name = "PACKAGE_DIR")]
     verify: Option<PathBuf>,
 
-    /// Destination folder for `--analyze` (vault root) or `--restore` (output directory)
+    /// Destination path for `--analyze` (vault root) or `--restore` (output dir)
     #[arg(long, value_name = "DIR")]
     dest: Option<PathBuf>,
 
-    /// Game or project display name (used with Phase 2 / `--analyze`)
+    /// Package display name (used with `--analyze`)
     #[arg(long, value_name = "NAME")]
     game: Option<String>,
 

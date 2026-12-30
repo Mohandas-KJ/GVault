@@ -44,18 +44,17 @@ impl DiscoveryDisplay {
     pub fn print_header(&self) -> io::Result<()> {
         let mut out = io::stdout();
         writeln!(out)?;
-        write!(out, "{}", self.theme.section_header("LAN SMB DISCOVERY"))?;
+        write!(out, "{}", self.theme.section_header("Discovery"))?;
         writeln!(
             out,
-            "{} Scanning local network (timeout: {}s)...",
-            self.theme.badge_info(),
+            "  scanning LAN (timeout {}s)",
             self.total_timeout.as_secs()
         )?;
         if self.interactive_tty {
             writeln!(
                 out,
                 "{}",
-                self.theme.dim("    [Enter] Stop & select   [m] Manual host   [q] Quit")
+                self.theme.dim("  enter: stop  |  m: manual  |  q: quit")
             )?;
         }
         writeln!(out)?;
@@ -242,16 +241,16 @@ impl TransferDisplay {
         let mut out = io::stdout();
         let _ = write!(
             out,
-            "\r  {} {:>5.1}% | {}/{} | {:.1} MB/s raw ({:.1} wire) | ETA {} | {}/{} chunks{}",
-            self.theme.paint(&bar, Theme::PRIMARY, false),
+            "\r  {:>5.1}% {}  {}/{}  {:.1} MB/s ({:.1} raw)  {}/{}  eta {}{}",
             pct,
+            self.theme.paint(&bar, Theme::PRIMARY, false),
             crate::scanner::analyzer::format_bytes(raw_bytes_done),
             crate::scanner::analyzer::format_bytes(total_raw_bytes),
-            raw_mbps,
             wire_mbps,
-            eta,
+            raw_mbps,
             completed_chunks,
             total_chunks,
+            eta,
             self.theme.dim(&resumed_note),
         );
         let _ = execute!(out, Clear(ClearType::UntilNewLine));
@@ -266,7 +265,7 @@ impl TransferDisplay {
         let mut out = io::stdout();
         let _ = write!(
             out,
-            "\r  {} Verifying package integrity: {}/{} chunks...",
+            "\r  {} verifying {}/{}",
             self.theme.badge_info(),
             verified,
             total
@@ -359,16 +358,16 @@ impl RestoreDisplay {
         let mut out = io::stdout();
         let _ = write!(
             out,
-            "\r  {} {:>5.1}% | {}/{} | {:.1} MB/s raw ({:.1} wire) | ETA {} | {}/{} chunks",
-            self.theme.paint(&bar, Theme::ACCENT, false),
+            "\r  {:>5.1}% {}  {}/{}  {:.1} MB/s ({:.1} raw)  {}/{}  eta {}",
             pct,
+            self.theme.paint(&bar, Theme::ACCENT, false),
             crate::scanner::analyzer::format_bytes(raw_bytes_done),
             crate::scanner::analyzer::format_bytes(total_raw_bytes),
-            raw_mbps,
             wire_mbps,
-            eta,
+            raw_mbps,
             completed_chunks,
             total_chunks,
+            eta,
         );
         let _ = execute!(out, Clear(ClearType::UntilNewLine));
         let _ = out.flush();
@@ -388,7 +387,7 @@ impl RestoreDisplay {
         let mut out = io::stdout();
         let _ = write!(
             out,
-            "\r  {} Verifying restored files (BLAKE3): {}/{}...",
+            "\r  {} verifying files {}/{}",
             self.theme.badge_info(),
             verified,
             total
