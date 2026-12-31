@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use crate::compression::CompressionAlgorithm;
 use crate::package::chunk::{is_safe_chunk_filename, pack_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, PackagePaths};
-use crate::utils::filesystem::{atomic_write_file, PackShardReader};
+use crate::utils::filesystem::{atomic_write_file, SeqPackReader};
 use crate::utils::hashing::{verify_bytes, verify_file_slice_hash};
 
 /// 4 MiB write buffer streams continuously over SMB2/3 with large sequential `WriteFile` calls.
@@ -257,7 +257,7 @@ where
         let reader = scope.spawn(move || {
             for (fname, chunks) in work_items {
                 let path = data_dir.join(fname);
-                let shard = match PackShardReader::open(&path)
+                let mut shard = match SeqPackReader::open(&path)
                     .with_context(|| format!("missing pack/chunk file {}", path.display()))
                 {
                     Ok(r) => r,

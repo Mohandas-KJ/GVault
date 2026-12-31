@@ -29,7 +29,7 @@ use crate::compression::decompress_bytes_with_hint;
 use crate::package::chunk::is_safe_chunk_filename;
 use crate::package::manifest::{Manifest, MANIFEST_FILENAME};
 use crate::scanner::enumerator::{validate_relative_path, FileMetadataSnapshot};
-use crate::utils::filesystem::PackShardReader;
+use crate::utils::filesystem::SeqPackReader;
 use crate::utils::hashing::{verify_bytes, verify_file_hash};
 
 const RESTORE_PIPE_DEPTH: usize = 4;
@@ -239,8 +239,8 @@ where
         let data_dir_ref = &data_dir;
         let cancel_r = cancel;
         let reader_handle = scope.spawn(move || {
-            // Keep a multi-flight PackShardReader open per pack shard (4 parallel SMB2 read streams).
-            let mut open_pack: Option<(String, PackShardReader)> = None;
+            // Keep one continuous async overlapped handle open per pack shard (zero barrier between chunks).
+            let mut open_pack: Option<(String, SeqPackReader)> = None;
             for &idx in read_order_ref {
                 if cancel_r.is_cancelled() {
                     break;
@@ -253,12 +253,12 @@ where
                         .unwrap_or(true);
                     if need_open {
                         let chunk_path = data_dir_ref.join(&chunk.filename);
-                        let reader = PackShardReader::open(&chunk_path).with_context(|| {
+                        let reader = SeqPackReader::open(&chunk_path).with_context(|| {
                             format!("failed opening vault file '{}'", chunk_path.display())
                         })?;
                         open_pack = Some((chunk.filename.clone(), reader));
                     }
-                    let (_, shard) = open_pack.as_ref().expect("pack reader open");
+                    let (_, shard) = open_pack.as_mut().expect("pack reader open");
                     let mut buf = pool_rx.recv().unwrap_or_default();
                     let needed = chunk.stored_size as usize;
                     if buf.capacity() < needed {
@@ -637,7 +637,7 @@ where
         ca.filename.cmp(&cb.filename).then_with(|| ca.offset.cmp(&cb.offset))
     });
 
-    let mut open_pack: Option<(String, PackShardReader)> = None;
+    let mut open_pack: Option<(String, SeqPackReader)> = None;
     let mut stored_bytes = Vec::new();
 
     for (done_idx, &chunk_idx) in read_order.iter().enumerate() {
@@ -651,12 +651,12 @@ where
             .unwrap_or(true);
         if need_open {
             let chunk_path = data_dir.join(&chunk.filename);
-            let shard = PackShardReader::open(&chunk_path).with_context(|| {
+            let shard = SeqPackReader::open(&chunk_path).with_context(|| {
                 format!("missing or unreadable vault file '{}'", chunk_path.display())
             })?;
             open_pack = Some((chunk.filename.clone(), shard));
         }
-        let (_, shard) = open_pack.as_ref().expect("pack reader open");
+        let (_, shard) = open_pack.as_mut().expect("pack reader open");
         let needed = chunk.stored_size as usize;
         if stored_bytes.capacity() < needed {
             stored_bytes.reserve(needed - stored_bytes.capacity());

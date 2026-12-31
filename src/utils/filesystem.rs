@@ -269,6 +269,457 @@ fn read_slice_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::
     Ok(())
 }
 
+/// Continuous single-handle async overlapped sequential reader (Windows) with clean
+/// `PackShardReader` fallback on Linux/Unix.
+///
+/// On Windows, opens ONE handle with `FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED`
+/// and keeps a continuous ring of 8 × 2 MiB (16 MiB) async `ReadFile` requests in flight
+/// with **zero stop-and-wait barrier between chunks** and **zero per-chunk thread spawns** —
+/// matching `CopyFile2` / `robocopy` behavior while keeping peak RAM strictly bounded.
+#[cfg(windows)]
+pub mod overlapped {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr;
+
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_HANDLE_EOF: u32 = 38;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    const RING_SLOTS: usize = 8;
+    const BLOCK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB × 8 = 16 MiB in flight
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *const u8,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn ReadFile(
+            h_file: isize,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: isize,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: isize, lp_overlapped: *const Overlapped) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct IoSlot {
+        ov: Box<Overlapped>,
+        buf: Vec<u8>,
+        in_flight: bool,
+        file_offset: u64,
+        requested: usize,
+        ready: bool,
+        valid_len: usize,
+        cursor: usize,
+    }
+
+    pub struct OverlappedStreamReader {
+        file: File,
+        raw_handle: isize,
+        file_len: u64,
+        slots: Vec<IoSlot>,
+        head: usize,
+        next_submit_offset: u64,
+        logical_pos: u64,
+    }
+
+    impl OverlappedStreamReader {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED)
+                .open(path)?;
+            let file_len = file.metadata()?.len();
+            let raw_handle = file.as_raw_handle() as isize;
+
+            let mut slots: Vec<IoSlot> = Vec::with_capacity(RING_SLOTS);
+            for _ in 0..RING_SLOTS {
+                let h_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                if h_event == 0 {
+                    // Clean up already-created events on failure
+                    for s in slots.drain(..) {
+                        unsafe { CloseHandle(s.ov.h_event) };
+                    }
+                    return Err(io::Error::last_os_error());
+                }
+                slots.push(IoSlot {
+                    ov: Box::new(Overlapped {
+                        internal: 0,
+                        internal_high: 0,
+                        offset: 0,
+                        offset_high: 0,
+                        h_event,
+                    }),
+                    buf: vec![0u8; BLOCK_SIZE],
+                    in_flight: false,
+                    file_offset: 0,
+                    requested: 0,
+                    ready: false,
+                    valid_len: 0,
+                    cursor: 0,
+                });
+            }
+
+            let mut reader = Self {
+                file,
+                raw_handle,
+                file_len,
+                slots,
+                head: 0,
+                next_submit_offset: 0,
+                logical_pos: 0,
+            };
+            reader.prime_ring()?;
+            Ok(reader)
+        }
+
+        pub fn len(&self) -> u64 {
+            self.file_len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.file_len == 0
+        }
+
+        fn submit_slot(&mut self, slot_idx: usize) -> io::Result<()> {
+            if self.next_submit_offset >= self.file_len {
+                return Ok(());
+            }
+            let remaining = self.file_len - self.next_submit_offset;
+            let to_read = remaining.min(BLOCK_SIZE as u64) as usize;
+            let offset = self.next_submit_offset;
+
+            let slot = &mut self.slots[slot_idx];
+            slot.ov.internal = 0;
+            slot.ov.internal_high = 0;
+            slot.ov.offset = offset as u32;
+            slot.ov.offset_high = (offset >> 32) as u32;
+            slot.file_offset = offset;
+            slot.requested = to_read;
+            slot.ready = false;
+            slot.valid_len = 0;
+            slot.cursor = 0;
+
+            let mut bytes_read: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.raw_handle,
+                    slot.buf.as_mut_ptr(),
+                    to_read as u32,
+                    &mut bytes_read,
+                    &mut *slot.ov,
+                )
+            };
+
+            if ok != 0 {
+                // Completed synchronously right away
+                slot.in_flight = false;
+                slot.ready = true;
+                slot.valid_len = bytes_read as usize;
+                self.next_submit_offset += to_read as u64;
+                return Ok(());
+            }
+
+            let err_code = unsafe { GetLastError() };
+            if err_code == ERROR_IO_PENDING {
+                slot.in_flight = true;
+                self.next_submit_offset += to_read as u64;
+                Ok(())
+            } else if err_code == ERROR_HANDLE_EOF {
+                slot.in_flight = false;
+                slot.ready = true;
+                slot.valid_len = 0;
+                self.next_submit_offset = self.file_len;
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(err_code as i32))
+            }
+        }
+
+        fn prime_ring(&mut self) -> io::Result<()> {
+            for idx in 0..RING_SLOTS {
+                if self.next_submit_offset >= self.file_len {
+                    break;
+                }
+                let idx_order = (self.head + idx) % RING_SLOTS;
+                if !self.slots[idx_order].in_flight && !self.slots[idx_order].ready {
+                    self.submit_slot(idx_order)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn wait_slot(&mut self, slot_idx: usize) -> io::Result<()> {
+            let slot = &mut self.slots[slot_idx];
+            if slot.ready {
+                return Ok(());
+            }
+            if !slot.in_flight {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in overlapped pack reader",
+                ));
+            }
+            let mut transferred: u32 = 0;
+            let ok = unsafe {
+                GetOverlappedResult(self.raw_handle, &mut *slot.ov, &mut transferred, 1)
+            };
+            slot.in_flight = false;
+            if ok == 0 {
+                let err_code = unsafe { GetLastError() };
+                if err_code == ERROR_HANDLE_EOF {
+                    slot.ready = true;
+                    slot.valid_len = 0;
+                    return Ok(());
+                }
+                return Err(io::Error::from_raw_os_error(err_code as i32));
+            }
+
+            let mut got = transferred as usize;
+            // Handle rare short SMB reads inside a file by synchronously finishing the slot tail.
+            while got < slot.requested {
+                let tail_off = slot.file_offset + got as u64;
+                let tail_len = (slot.requested - got) as u32;
+                slot.ov.internal = 0;
+                slot.ov.internal_high = 0;
+                slot.ov.offset = tail_off as u32;
+                slot.ov.offset_high = (tail_off >> 32) as u32;
+                let mut more: u32 = 0;
+                let r = unsafe {
+                    ReadFile(
+                        self.raw_handle,
+                        slot.buf.as_mut_ptr().add(got),
+                        tail_len,
+                        &mut more,
+                        &mut *slot.ov,
+                    )
+                };
+                if r == 0 {
+                    let code = unsafe { GetLastError() };
+                    if code == ERROR_IO_PENDING {
+                        let w = unsafe {
+                            GetOverlappedResult(self.raw_handle, &mut *slot.ov, &mut more, 1)
+                        };
+                        if w == 0 {
+                            let wcode = unsafe { GetLastError() };
+                            if wcode == ERROR_HANDLE_EOF {
+                                break;
+                            }
+                            return Err(io::Error::from_raw_os_error(wcode as i32));
+                        }
+                    } else if code == ERROR_HANDLE_EOF {
+                        break;
+                    } else {
+                        return Err(io::Error::from_raw_os_error(code as i32));
+                    }
+                }
+                if more == 0 {
+                    break;
+                }
+                got += more as usize;
+            }
+
+            slot.ready = true;
+            slot.valid_len = got;
+            slot.cursor = 0;
+            Ok(())
+        }
+
+        fn cancel_and_drain(&mut self) {
+            let has_pending = self.slots.iter().any(|s| s.in_flight);
+            if has_pending {
+                unsafe { CancelIoEx(self.raw_handle, ptr::null()) };
+            }
+            for slot in &mut self.slots {
+                if slot.in_flight {
+                    let mut transferred: u32 = 0;
+                    unsafe {
+                        GetOverlappedResult(self.raw_handle, &mut *slot.ov, &mut transferred, 1);
+                    }
+                    slot.in_flight = false;
+                }
+                slot.ready = false;
+                slot.valid_len = 0;
+                slot.cursor = 0;
+            }
+        }
+
+        fn reset_to(&mut self, offset: u64) -> io::Result<()> {
+            self.cancel_and_drain();
+            self.head = 0;
+            self.next_submit_offset = offset;
+            self.logical_pos = offset;
+            self.prime_ring()
+        }
+
+        fn skip_bytes(&mut self, mut count: u64) -> io::Result<()> {
+            while count > 0 {
+                let head = self.head;
+                self.wait_slot(head)?;
+                let avail = (self.slots[head].valid_len - self.slots[head].cursor) as u64;
+                if avail == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while skipping gap in pack shard",
+                    ));
+                }
+                let take = avail.min(count);
+                self.slots[head].cursor += take as usize;
+                self.logical_pos += take;
+                count -= take;
+
+                if self.slots[head].cursor >= self.slots[head].valid_len {
+                    self.slots[head].ready = false;
+                    self.slots[head].valid_len = 0;
+                    self.slots[head].cursor = 0;
+                    self.submit_slot(head)?;
+                    self.head = (self.head + 1) % RING_SLOTS;
+                }
+            }
+            Ok(())
+        }
+
+        /// Read exactly `dst.len()` bytes starting at `offset` from the continuous async ring.
+        /// Contiguous reads (`offset == logical_pos`) NEVER drain or stall the ring.
+        pub fn read_exact_at(&mut self, offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+            let end = offset.checked_add(dst.len() as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
+            })?;
+            if end > self.file_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("read past EOF ({} > {})", end, self.file_len),
+                ));
+            }
+            if dst.is_empty() {
+                return Ok(());
+            }
+
+            if offset != self.logical_pos {
+                if offset > self.logical_pos && (offset - self.logical_pos) <= (BLOCK_SIZE * 4) as u64
+                {
+                    self.skip_bytes(offset - self.logical_pos)?;
+                } else {
+                    self.reset_to(offset)?;
+                }
+            }
+
+            while !dst.is_empty() {
+                let head = self.head;
+                self.wait_slot(head)?;
+                let avail = self.slots[head].valid_len - self.slots[head].cursor;
+                if avail == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF in overlapped pack reader",
+                    ));
+                }
+                let take = avail.min(dst.len());
+                let src_start = self.slots[head].cursor;
+                dst[..take].copy_from_slice(&self.slots[head].buf[src_start..src_start + take]);
+                self.slots[head].cursor += take;
+                self.logical_pos += take as u64;
+                dst = &mut dst[take..];
+
+                if self.slots[head].cursor >= self.slots[head].valid_len {
+                    self.slots[head].ready = false;
+                    self.slots[head].valid_len = 0;
+                    self.slots[head].cursor = 0;
+                    self.submit_slot(head)?;
+                    self.head = (self.head + 1) % RING_SLOTS;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OverlappedStreamReader {
+        fn drop(&mut self) {
+            // MANDATORY safety invariant: cancel & drain ALL in-flight kernel I/O
+            // before freeing `Box<Overlapped>` or `Vec<u8>` buffers!
+            self.cancel_and_drain();
+            for slot in &self.slots {
+                if slot.ov.h_event != 0 {
+                    unsafe { CloseHandle(slot.ov.h_event) };
+                }
+            }
+            // Prevent unused field warning; `self.file` closes the OS handle right after events.
+            let _ = &self.file;
+        }
+    }
+}
+
+/// Platform-unified sequential pack reader:
+/// - Windows: continuous single-handle `FILE_FLAG_OVERLAPPED` ring (8 × 2 MiB in flight)
+/// - Linux/Unix: `PackShardReader` positional striped reader
+pub enum SeqPackReader {
+    #[cfg(windows)]
+    Overlapped(overlapped::OverlappedStreamReader),
+    #[cfg(not(windows))]
+    Striped(PackShardReader),
+}
+
+impl SeqPackReader {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self::Overlapped(overlapped::OverlappedStreamReader::open(path)?))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::Striped(PackShardReader::open(path)?))
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        match self {
+            #[cfg(windows)]
+            Self::Overlapped(r) => r.len(),
+            #[cfg(not(windows))]
+            Self::Striped(r) => r.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Overlapped(r) => r.read_exact_at(offset, dst),
+            #[cfg(not(windows))]
+            Self::Striped(r) => r.read_exact_at(offset, dst),
+        }
+    }
+}
+
 /// Write `contents` to a sibling temp file, fsync, and rename into place.
 pub fn atomic_write_file(target: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
@@ -467,5 +918,62 @@ mod tests {
         // Past-EOF must fail loudly
         let mut oob = vec![0u8; 64];
         assert!(reader.read_exact_at(total_len as u64 - 16, &mut oob).is_err());
+    }
+
+    #[test]
+    fn seq_pack_reader_streams_wraps_ring_skips_and_seeks_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pack_overlapped.gvp");
+
+        // 23 MiB + odd bytes forces the 8 × 2 MiB (16 MiB) async ring to wrap around completely!
+        let total_len = 23 * 1024 * 1024 + 321;
+        let mut expected = Vec::with_capacity(total_len);
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..(total_len / 8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            expected.extend_from_slice(&x.to_le_bytes());
+        }
+        expected.resize(total_len, 0x5A);
+        fs::write(&path, &expected).unwrap();
+
+        let mut reader = SeqPackReader::open(&path).unwrap();
+        assert_eq!(reader.len(), total_len as u64);
+
+        // 1. Continuous uneven-chunk streaming across the entire 23 MiB file
+        let mut rebuilt = Vec::with_capacity(total_len);
+        let mut offset = 0usize;
+        let chunk_sizes = [1_500_000, 3_333_333, 5_000_000, 2_097_152, 4_194_304];
+        let mut ci = 0;
+        while offset < total_len {
+            let take = chunk_sizes[ci % chunk_sizes.len()].min(total_len - offset);
+            ci += 1;
+            let mut buf = vec![0u8; take];
+            reader.read_exact_at(offset as u64, &mut buf).unwrap();
+            rebuilt.extend_from_slice(&buf);
+            offset += take;
+        }
+        assert_eq!(rebuilt, expected);
+
+        // 2. Backward reset + forward small gap skip (inside ring)
+        let mut slice1 = vec![0u8; 500_000];
+        reader.read_exact_at(100_000, &mut slice1).unwrap();
+        assert_eq!(slice1, expected[100_000..600_000]);
+
+        let mut slice2 = vec![0u8; 300_000];
+        reader.read_exact_at(2_000_000, &mut slice2).unwrap();
+        assert_eq!(slice2, expected[2_000_000..2_300_000]);
+
+        // 3. Past-EOF must fail loudly
+        let mut oob = vec![0u8; 128];
+        assert!(reader.read_exact_at(total_len as u64 - 10, &mut oob).is_err());
+
+        // 4. Early drop with full async ring in flight (must cancel & drain cleanly)
+        let mut early = SeqPackReader::open(&path).unwrap();
+        let mut tiny = vec![0u8; 64];
+        early.read_exact_at(0, &mut tiny).unwrap();
+        assert_eq!(tiny, expected[..64]);
+        drop(early);
     }
 }
