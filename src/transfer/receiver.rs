@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
@@ -12,15 +12,17 @@ use anyhow::{bail, Context, Result};
 use crate::compression::CompressionAlgorithm;
 use crate::package::chunk::{is_safe_chunk_filename, pack_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, PackagePaths};
-use crate::utils::filesystem::atomic_write_file;
+use crate::utils::filesystem::{atomic_write_file, open_sequential_read};
 use crate::utils::hashing::{verify_bytes, verify_file_slice_hash};
 
 /// 4 MiB write buffer streams continuously over SMB2/3 with large sequential `WriteFile` calls.
 const PACK_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// 4 MiB read buffer matches the pack writer for large sequential SMB2/3 reads.
+const PACK_READ_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Roll to a new pack shard at 4 GiB to stay friendly across SMB shares and filesystems.
 pub const MAX_PACK_SHARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Bounded read-ahead queue depth for pipelined final verification.
-const VERIFY_PIPE_DEPTH: usize = 3;
+const VERIFY_PIPE_DEPTH: usize = 4;
 
 /// Sequential pack-shard writer keeping ONE open `BufWriter<File>` on SMB.
 ///
@@ -244,16 +246,20 @@ where
         return Ok(());
     }
 
-    // Pipelined sequential read-ahead + parallel BLAKE3 hashing
+    // Pipelined sequential read-ahead + recycled buffer pool + BLAKE3 hashing
     let work_items: Vec<(&str, Vec<&ChunkRecord>)> = by_file.into_iter().collect();
 
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = sync_channel::<Result<(u64, String, Vec<u8>)>>(VERIFY_PIPE_DEPTH);
+        let (pool_tx, pool_rx) = sync_channel::<Vec<u8>>(VERIFY_PIPE_DEPTH + 1);
+        for _ in 0..(VERIFY_PIPE_DEPTH + 1) {
+            let _ = pool_tx.send(Vec::new());
+        }
 
         let reader = scope.spawn(move || {
             for (fname, chunks) in work_items {
                 let path = data_dir.join(fname);
-                let mut file = match File::open(&path)
+                let file = match open_sequential_read(&path)
                     .with_context(|| format!("missing pack/chunk file {}", path.display()))
                 {
                     Ok(f) => f,
@@ -269,6 +275,7 @@ where
                         return;
                     }
                 };
+                let mut reader = BufReader::with_capacity(PACK_READ_BUF_BYTES, file);
 
                 let mut cur_pos = 0u64;
                 for chunk in chunks {
@@ -285,13 +292,20 @@ where
                         }
                     };
                     if cur_pos != chunk.offset {
-                        if let Err(e) = file.seek(SeekFrom::Start(chunk.offset)) {
+                        if let Err(e) = reader.seek(SeekFrom::Start(chunk.offset)) {
                             let _ = tx.send(Err(e.into()));
                             return;
                         }
                     }
-                    let mut buf = vec![0u8; chunk.stored_size as usize];
-                    if let Err(e) = file.read_exact(&mut buf).with_context(|| {
+                    // Reuse a recycled buffer to avoid per-chunk VirtualAlloc/memset(0)/page-fault churn.
+                    let mut buf = pool_rx.recv().unwrap_or_default();
+                    let needed = chunk.stored_size as usize;
+                    if buf.capacity() < needed {
+                        buf.reserve(needed - buf.capacity());
+                    }
+                    buf.resize(needed, 0);
+
+                    if let Err(e) = reader.read_exact(&mut buf).with_context(|| {
                         format!("failed reading chunk {} from '{}'", chunk.id, fname)
                     }) {
                         let _ = tx.send(Err(e));
@@ -315,7 +329,9 @@ where
         for msg in rx {
             match msg {
                 Ok((id, expected_hash, buf)) => {
-                    if !verify_bytes(&buf, &expected_hash) {
+                    let ok = verify_bytes(&buf, &expected_hash);
+                    let _ = pool_tx.try_send(buf);
+                    if !ok {
                         first_err = Some(anyhow::anyhow!(
                             "chunk {} failed final BLAKE3 verification — package NOT finalized",
                             id

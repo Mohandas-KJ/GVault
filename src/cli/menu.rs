@@ -1519,13 +1519,18 @@ pub async fn run_phase3(
             } else {
                 0.0
             };
-            let avg_raw_mbps = if elapsed.as_secs_f64() > 0.01 {
-                (total_raw_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+            let write_raw_mbps = if transfer_elapsed.as_secs_f64() > 0.01 {
+                (total_raw_bytes as f64 / (1024.0 * 1024.0)) / transfer_elapsed.as_secs_f64()
             } else {
                 0.0
             };
-            let avg_wire_mbps = if transfer_elapsed.as_secs_f64() > 0.01 {
+            let write_wire_mbps = if transfer_elapsed.as_secs_f64() > 0.01 {
                 (total_stored_bytes as f64 / (1024.0 * 1024.0)) / transfer_elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+            let verify_mbps = if verify_elapsed.as_secs_f64() > 0.01 {
+                (total_stored_bytes as f64 / (1024.0 * 1024.0)) / verify_elapsed.as_secs_f64()
             } else {
                 0.0
             };
@@ -1554,9 +1559,14 @@ pub async fn run_phase3(
             );
             println!(
                 "      {} {:.1} MB/s wire, {:.1} MB/s raw",
-                theme.dim("rate  "),
-                avg_wire_mbps,
-                avg_raw_mbps
+                theme.dim("write "),
+                write_wire_mbps,
+                write_raw_mbps
+            );
+            println!(
+                "      {} {:.1} MB/s wire",
+                theme.dim("verify"),
+                verify_mbps
             );
             println!(
                 "      {} {} files, {} chunks{}",
@@ -1932,13 +1942,18 @@ pub async fn run_phase4_restore(
         return Ok(());
     }
 
-    let avg_raw_mbps = if res.elapsed.as_secs_f64() > 0.01 {
-        (res.total_raw_bytes as f64 / (1024.0 * 1024.0)) / res.elapsed.as_secs_f64()
+    let extract_raw_mbps = if res.restore_elapsed.as_secs_f64() > 0.01 {
+        (res.total_raw_bytes as f64 / (1024.0 * 1024.0)) / res.restore_elapsed.as_secs_f64()
     } else {
         0.0
     };
-    let avg_wire_mbps = if res.restore_elapsed.as_secs_f64() > 0.01 {
+    let extract_wire_mbps = if res.restore_elapsed.as_secs_f64() > 0.01 {
         (res.total_stored_bytes as f64 / (1024.0 * 1024.0)) / res.restore_elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    let verify_file_mbps = if res.verify_elapsed.as_secs_f64() > 0.01 {
+        (res.total_raw_bytes as f64 / (1024.0 * 1024.0)) / res.verify_elapsed.as_secs_f64()
     } else {
         0.0
     };
@@ -1966,9 +1981,14 @@ pub async fn run_phase4_restore(
     );
     println!(
         "      {} {:.1} MB/s wire, {:.1} MB/s raw",
-        theme.dim("rate  "),
-        avg_wire_mbps,
-        avg_raw_mbps
+        theme.dim("read  "),
+        extract_wire_mbps,
+        extract_raw_mbps
+    );
+    println!(
+        "      {} {:.1} MB/s local",
+        theme.dim("verify"),
+        verify_file_mbps
     );
     if res.symlinks_noted > 0 {
         println!(

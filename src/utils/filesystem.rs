@@ -118,6 +118,27 @@ pub fn normalize_vault_path(host: &str, raw_input: &str) -> Result<NormalizedVau
     })
 }
 
+/// Open a file strictly read-only with a sequential-access OS hint.
+///
+/// On Windows, sets `FILE_FLAG_SEQUENTIAL_SCAN` (`0x0800_0000`) so the SMB2/3
+/// redirector (`mrxsmb20.sys`) aggressively prefetches sequential reads across the
+/// network — matching `CopyFile2` / `robocopy` behavior with zero `unsafe` code.
+pub fn open_sequential_read(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 /// Write `contents` to a sibling temp file, fsync, and rename into place.
 pub fn atomic_write_file(target: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {

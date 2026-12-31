@@ -188,3 +188,54 @@ async fn restore_rejects_path_traversal_manifest() {
     let err = restore_package(&pkg_dir, restore_dir.path(), &RestoreCancel::new(), |_| {});
     assert!(err.is_err(), "traversal manifest must be rejected before writing");
 }
+
+#[tokio::test]
+async fn restores_scrambled_out_of_order_pack_byte_for_byte() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let expected = create_sample_game(src_dir.path());
+    let donor_vault = tempfile::tempdir().unwrap();
+    let donor_pkg = transfer_game(src_dir.path(), donor_vault.path(), CompressionAlgorithm::Zstd).await;
+
+    // Rebuild a package where chunks are physically stored in REVERSED order inside pack_000001.gvp
+    // (simulating parallel compression finishing out of order, like F1_25.valv).
+    let mut manifest = Manifest::load_and_validate(&donor_pkg.join("manifest.json")).unwrap();
+    assert!(manifest.chunks.len() >= 3);
+
+    let scrambled_vault = tempfile::tempdir().unwrap();
+    let scrambled_pkg = scrambled_vault.path().join("F1_25_Scrambled.valv");
+    fs::create_dir_all(scrambled_pkg.join("data")).unwrap();
+
+    let donor_data = donor_pkg.join("data");
+    let mut new_pack = Vec::new();
+    let mut order: Vec<usize> = (0..manifest.chunks.len()).collect();
+    order.reverse();
+
+    for idx in order {
+        let ch = &mut manifest.chunks[idx];
+        let old_path = donor_data.join(&ch.filename);
+        let old_bytes = fs::read(&old_path).unwrap();
+        let s = ch.offset as usize;
+        let e = s + ch.stored_size as usize;
+        let new_offset = new_pack.len() as u64;
+        new_pack.extend_from_slice(&old_bytes[s..e]);
+        ch.filename = "pack_000001.gvp".into();
+        ch.offset = new_offset;
+    }
+
+    fs::write(scrambled_pkg.join("data/pack_000001.gvp"), &new_pack).unwrap();
+    manifest.write_atomic(&scrambled_pkg.join("manifest.json")).unwrap();
+
+    // Deep verify & restore must succeed and match every single source file byte-for-byte
+    verify_package_deep(&scrambled_pkg, |_, _| {}).unwrap();
+    let restore_dir = tempfile::tempdir().unwrap();
+    let res = restore_package(&scrambled_pkg, restore_dir.path(), &RestoreCancel::new(), |_| {})
+        .unwrap();
+    assert!(!res.cancelled);
+    assert_eq!(res.files_restored, expected.len());
+    assert_eq!(res.empty_dirs_restored, 1);
+
+    for (rel, bytes) in &expected {
+        let restored = fs::read(restore_dir.path().join(rel)).unwrap();
+        assert_eq!(&restored, bytes, "scrambled-pack restore mismatch on '{}'", rel);
+    }
+}

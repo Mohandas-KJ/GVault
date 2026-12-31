@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -29,9 +29,11 @@ use crate::compression::decompress_bytes_with_hint;
 use crate::package::chunk::is_safe_chunk_filename;
 use crate::package::manifest::{Manifest, MANIFEST_FILENAME};
 use crate::scanner::enumerator::{validate_relative_path, FileMetadataSnapshot};
+use crate::utils::filesystem::open_sequential_read;
 use crate::utils::hashing::{verify_bytes, verify_file_hash};
 
-const RESTORE_PIPE_DEPTH: usize = 2;
+const RESTORE_PIPE_DEPTH: usize = 4;
+const RESTORE_READ_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential SMB read buffer
 const RESTORE_BUF_WRITER_BYTES: usize = 256 * 1024; // 256 KB buffered SSD writes
 
 /// Cooperative cancellation handle for restore/verify operations.
@@ -215,21 +217,36 @@ where
     let mut stored_bytes_done = 0u64;
     let mut cancelled = false;
 
-    // 3-stage bounded pipeline: SMB Read -> Verify + Decompress -> BufWriter SSD Write
+    // Sort read order strictly by `(filename, offset)` so SMB reads stream linearly
+    // byte 0 -> EOF even when chunks were written out of order by parallel compressors.
+    let mut read_order: Vec<usize> = (0..manifest.chunks.len()).collect();
+    read_order.sort_by(|&a, &b| {
+        let ca = &manifest.chunks[a];
+        let cb = &manifest.chunks[b];
+        ca.filename.cmp(&cb.filename).then_with(|| ca.offset.cmp(&cb.offset))
+    });
+
+    // 3-stage bounded pipeline: Sequential SMB Read -> Verify + Decompress -> Seek-Safe SSD Write
     let pipeline_res: Result<()> = std::thread::scope(|scope| {
         let (stored_tx, stored_rx) = sync_channel::<Result<(usize, Vec<u8>)>>(RESTORE_PIPE_DEPTH);
         let (decoded_tx, decoded_rx) = sync_channel::<Result<DecodedChunk>>(RESTORE_PIPE_DEPTH);
+        let (pool_tx, pool_rx) = sync_channel::<Vec<u8>>(RESTORE_PIPE_DEPTH + 1);
+        for _ in 0..(RESTORE_PIPE_DEPTH + 1) {
+            let _ = pool_tx.send(Vec::new());
+        }
 
         let chunks_ref = &manifest.chunks;
+        let read_order_ref = &read_order;
         let data_dir_ref = &data_dir;
         let cancel_r = cancel;
         let reader_handle = scope.spawn(move || {
-            // Keep one open file handle per pack shard so sequential chunks stream with zero reopen overhead.
-            let mut open_pack: Option<(String, File, u64)> = None;
-            for (idx, chunk) in chunks_ref.iter().enumerate() {
+            // Keep one FILE_FLAG_SEQUENTIAL_SCAN + 4 MiB BufReader handle open per pack shard.
+            let mut open_pack: Option<(String, BufReader<File>, u64)> = None;
+            for &idx in read_order_ref {
                 if cancel_r.is_cancelled() {
                     break;
                 }
+                let chunk = &chunks_ref[idx];
                 let read_res: Result<Vec<u8>> = (|| {
                     let need_open = open_pack
                         .as_ref()
@@ -237,18 +254,24 @@ where
                         .unwrap_or(true);
                     if need_open {
                         let chunk_path = data_dir_ref.join(&chunk.filename);
-                        let fh = File::open(&chunk_path).with_context(|| {
+                        let fh = open_sequential_read(&chunk_path).with_context(|| {
                             format!("failed opening vault file '{}'", chunk_path.display())
                         })?;
-                        open_pack = Some((chunk.filename.clone(), fh, 0));
+                        let br = BufReader::with_capacity(RESTORE_READ_BUF_BYTES, fh);
+                        open_pack = Some((chunk.filename.clone(), br, 0));
                     }
-                    let (_, fh, cur_pos) = open_pack.as_mut().expect("pack handle open");
+                    let (_, br, cur_pos) = open_pack.as_mut().expect("pack handle open");
                     if *cur_pos != chunk.offset {
-                        fh.seek(SeekFrom::Start(chunk.offset))?;
+                        br.seek(SeekFrom::Start(chunk.offset))?;
                         *cur_pos = chunk.offset;
                     }
-                    let mut buf = vec![0u8; chunk.stored_size as usize];
-                    fh.read_exact(&mut buf).with_context(|| {
+                    let mut buf = pool_rx.recv().unwrap_or_default();
+                    let needed = chunk.stored_size as usize;
+                    if buf.capacity() < needed {
+                        buf.reserve(needed - buf.capacity());
+                    }
+                    buf.resize(needed, 0);
+                    br.read_exact(&mut buf).with_context(|| {
                         format!(
                             "failed reading chunk {} from '{}' at offset {}",
                             chunk.id, chunk.filename, chunk.offset
@@ -326,6 +349,8 @@ where
                         raw_bytes,
                     })
                 })();
+                // Immediately recycle compressed chunk buffer back to the SMB reader thread!
+                let _ = pool_tx.try_send(stored_bytes);
 
                 let failed = decoded_res.is_err();
                 if decoded_tx.send(decoded_res).is_err() || failed {
@@ -334,8 +359,8 @@ where
             }
         });
 
-        // Stage 3: buffered sequential SSD writer with open-handle mtime restoration
-        let mut active_writer: Option<(usize, BufWriter<File>)> = None;
+        // Stage 3: seek-safe buffered SSD writer with open-handle mtime restoration
+        let mut active_writer: Option<(usize, BufWriter<File>, u64)> = None;
         let mut write_err: Option<anyhow::Error> = None;
 
         for msg in decoded_rx {
@@ -359,11 +384,11 @@ where
 
                     let need_open = active_writer
                         .as_ref()
-                        .map(|(idx, _)| *idx != target.file_idx)
+                        .map(|(idx, _, _)| *idx != target.file_idx)
                         .unwrap_or(true);
 
                     if need_open {
-                        if let Some((prev_idx, mut prev_writer)) = active_writer.take() {
+                        if let Some((prev_idx, mut prev_writer, _)) = active_writer.take() {
                             if let Err(err) = prev_writer.flush() {
                                 write_err = Some(err.into());
                                 break;
@@ -415,14 +440,24 @@ where
                         active_writer = Some((
                             target.file_idx,
                             BufWriter::with_capacity(RESTORE_BUF_WRITER_BYTES, fh),
+                            target.file_offset,
                         ));
                     }
 
-                    if let Some((_, ref mut bw)) = active_writer {
+                    if let Some((_, ref mut bw, ref mut cur_pos)) = active_writer {
+                        // Explicit seek whenever out-of-order chunk slices land non-contiguously.
+                        if *cur_pos != target.file_offset {
+                            if let Err(err) = bw.seek(SeekFrom::Start(target.file_offset)) {
+                                write_err = Some(err.into());
+                                break;
+                            }
+                            *cur_pos = target.file_offset;
+                        }
                         if let Err(err) = bw.write_all(slice) {
                             write_err = Some(err.into());
                             break;
                         }
+                        *cur_pos = cur_pos.saturating_add(target.length);
                         remaining_bytes[target.file_idx] =
                             remaining_bytes[target.file_idx].saturating_sub(target.length);
                     }
@@ -447,7 +482,7 @@ where
         }
 
         // Flush & apply mtime on the very last open writer
-        if let Some((last_idx, mut last_writer)) = active_writer.take() {
+        if let Some((last_idx, mut last_writer, _)) = active_writer.take() {
             if let Err(err) = last_writer.flush() {
                 if write_err.is_none() {
                     write_err = Some(err.into());
@@ -600,9 +635,20 @@ where
 
     let data_dir = package_dir.join("data");
     let total = manifest.chunks.len();
-    let mut open_pack: Option<(String, File, u64)> = None;
 
-    for (idx, chunk) in manifest.chunks.iter().enumerate() {
+    // Sort strictly by `(filename, offset)` and reuse a single buffer + 4 MiB sequential handle.
+    let mut read_order: Vec<usize> = (0..manifest.chunks.len()).collect();
+    read_order.sort_by(|&a, &b| {
+        let ca = &manifest.chunks[a];
+        let cb = &manifest.chunks[b];
+        ca.filename.cmp(&cb.filename).then_with(|| ca.offset.cmp(&cb.offset))
+    });
+
+    let mut open_pack: Option<(String, BufReader<File>, u64)> = None;
+    let mut stored_bytes = Vec::new();
+
+    for (done_idx, &chunk_idx) in read_order.iter().enumerate() {
+        let chunk = &manifest.chunks[chunk_idx];
         if !is_safe_chunk_filename(&chunk.filename) {
             bail!("unsafe chunk filename '{}'", chunk.filename);
         }
@@ -612,18 +658,26 @@ where
             .unwrap_or(true);
         if need_open {
             let chunk_path = data_dir.join(&chunk.filename);
-            let fh = File::open(&chunk_path).with_context(|| {
+            let fh = open_sequential_read(&chunk_path).with_context(|| {
                 format!("missing or unreadable vault file '{}'", chunk_path.display())
             })?;
-            open_pack = Some((chunk.filename.clone(), fh, 0));
+            open_pack = Some((
+                chunk.filename.clone(),
+                BufReader::with_capacity(RESTORE_READ_BUF_BYTES, fh),
+                0,
+            ));
         }
-        let (_, fh, cur_pos) = open_pack.as_mut().expect("pack handle open");
+        let (_, br, cur_pos) = open_pack.as_mut().expect("pack handle open");
         if *cur_pos != chunk.offset {
-            fh.seek(SeekFrom::Start(chunk.offset))?;
+            br.seek(SeekFrom::Start(chunk.offset))?;
             *cur_pos = chunk.offset;
         }
-        let mut stored_bytes = vec![0u8; chunk.stored_size as usize];
-        fh.read_exact(&mut stored_bytes).with_context(|| {
+        let needed = chunk.stored_size as usize;
+        if stored_bytes.capacity() < needed {
+            stored_bytes.reserve(needed - stored_bytes.capacity());
+        }
+        stored_bytes.resize(needed, 0);
+        br.read_exact(&mut stored_bytes).with_context(|| {
             format!(
                 "missing or truncated chunk {} in '{}' at offset {}",
                 chunk.id, chunk.filename, chunk.offset
@@ -650,7 +704,7 @@ where
         if !verify_bytes(&raw_bytes, &chunk.raw_blake3) {
             bail!("chunk {} raw BLAKE3 mismatch after decompression!", chunk.id);
         }
-        on_progress(idx + 1, total);
+        on_progress(done_idx + 1, total);
     }
 
     Ok(VerifyReport {
