@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -29,11 +29,10 @@ use crate::compression::decompress_bytes_with_hint;
 use crate::package::chunk::is_safe_chunk_filename;
 use crate::package::manifest::{Manifest, MANIFEST_FILENAME};
 use crate::scanner::enumerator::{validate_relative_path, FileMetadataSnapshot};
-use crate::utils::filesystem::open_sequential_read;
+use crate::utils::filesystem::PackShardReader;
 use crate::utils::hashing::{verify_bytes, verify_file_hash};
 
 const RESTORE_PIPE_DEPTH: usize = 4;
-const RESTORE_READ_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential SMB read buffer
 const RESTORE_BUF_WRITER_BYTES: usize = 256 * 1024; // 256 KB buffered SSD writes
 
 /// Cooperative cancellation handle for restore/verify operations.
@@ -240,8 +239,8 @@ where
         let data_dir_ref = &data_dir;
         let cancel_r = cancel;
         let reader_handle = scope.spawn(move || {
-            // Keep one FILE_FLAG_SEQUENTIAL_SCAN + 4 MiB BufReader handle open per pack shard.
-            let mut open_pack: Option<(String, BufReader<File>, u64)> = None;
+            // Keep a multi-flight PackShardReader open per pack shard (4 parallel SMB2 read streams).
+            let mut open_pack: Option<(String, PackShardReader)> = None;
             for &idx in read_order_ref {
                 if cancel_r.is_cancelled() {
                     break;
@@ -250,34 +249,28 @@ where
                 let read_res: Result<Vec<u8>> = (|| {
                     let need_open = open_pack
                         .as_ref()
-                        .map(|(name, _, _)| name != &chunk.filename)
+                        .map(|(name, _)| name != &chunk.filename)
                         .unwrap_or(true);
                     if need_open {
                         let chunk_path = data_dir_ref.join(&chunk.filename);
-                        let fh = open_sequential_read(&chunk_path).with_context(|| {
+                        let reader = PackShardReader::open(&chunk_path).with_context(|| {
                             format!("failed opening vault file '{}'", chunk_path.display())
                         })?;
-                        let br = BufReader::with_capacity(RESTORE_READ_BUF_BYTES, fh);
-                        open_pack = Some((chunk.filename.clone(), br, 0));
+                        open_pack = Some((chunk.filename.clone(), reader));
                     }
-                    let (_, br, cur_pos) = open_pack.as_mut().expect("pack handle open");
-                    if *cur_pos != chunk.offset {
-                        br.seek(SeekFrom::Start(chunk.offset))?;
-                        *cur_pos = chunk.offset;
-                    }
+                    let (_, shard) = open_pack.as_ref().expect("pack reader open");
                     let mut buf = pool_rx.recv().unwrap_or_default();
                     let needed = chunk.stored_size as usize;
                     if buf.capacity() < needed {
                         buf.reserve(needed - buf.capacity());
                     }
                     buf.resize(needed, 0);
-                    br.read_exact(&mut buf).with_context(|| {
+                    shard.read_exact_at(chunk.offset, &mut buf).with_context(|| {
                         format!(
                             "failed reading chunk {} from '{}' at offset {}",
                             chunk.id, chunk.filename, chunk.offset
                         )
                     })?;
-                    *cur_pos = cur_pos.saturating_add(chunk.stored_size);
                     Ok(buf)
                 })();
                 let failed = read_res.is_err();
@@ -644,7 +637,7 @@ where
         ca.filename.cmp(&cb.filename).then_with(|| ca.offset.cmp(&cb.offset))
     });
 
-    let mut open_pack: Option<(String, BufReader<File>, u64)> = None;
+    let mut open_pack: Option<(String, PackShardReader)> = None;
     let mut stored_bytes = Vec::new();
 
     for (done_idx, &chunk_idx) in read_order.iter().enumerate() {
@@ -654,36 +647,27 @@ where
         }
         let need_open = open_pack
             .as_ref()
-            .map(|(name, _, _)| name != &chunk.filename)
+            .map(|(name, _)| name != &chunk.filename)
             .unwrap_or(true);
         if need_open {
             let chunk_path = data_dir.join(&chunk.filename);
-            let fh = open_sequential_read(&chunk_path).with_context(|| {
+            let shard = PackShardReader::open(&chunk_path).with_context(|| {
                 format!("missing or unreadable vault file '{}'", chunk_path.display())
             })?;
-            open_pack = Some((
-                chunk.filename.clone(),
-                BufReader::with_capacity(RESTORE_READ_BUF_BYTES, fh),
-                0,
-            ));
+            open_pack = Some((chunk.filename.clone(), shard));
         }
-        let (_, br, cur_pos) = open_pack.as_mut().expect("pack handle open");
-        if *cur_pos != chunk.offset {
-            br.seek(SeekFrom::Start(chunk.offset))?;
-            *cur_pos = chunk.offset;
-        }
+        let (_, shard) = open_pack.as_ref().expect("pack reader open");
         let needed = chunk.stored_size as usize;
         if stored_bytes.capacity() < needed {
             stored_bytes.reserve(needed - stored_bytes.capacity());
         }
         stored_bytes.resize(needed, 0);
-        br.read_exact(&mut stored_bytes).with_context(|| {
+        shard.read_exact_at(chunk.offset, &mut stored_bytes).with_context(|| {
             format!(
                 "missing or truncated chunk {} in '{}' at offset {}",
                 chunk.id, chunk.filename, chunk.offset
             )
         })?;
-        *cur_pos = cur_pos.saturating_add(chunk.stored_size);
         if !verify_bytes(&stored_bytes, &chunk.stored_blake3) {
             bail!("chunk {} stored BLAKE3 mismatch — corrupted!", chunk.id);
         }

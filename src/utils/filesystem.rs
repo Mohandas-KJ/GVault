@@ -139,6 +139,136 @@ pub fn open_sequential_read(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Number of concurrent read-only handles kept open per large pack shard so
+/// Windows SMB2/3 keeps multiple read requests in flight simultaneously (matching
+/// `CopyFile2` / `robocopy` without `unsafe` overlapped FFI).
+pub const PACK_READ_STREAMS: usize = 4;
+const PARALLEL_READ_THRESHOLD: usize = 8 * 1024 * 1024; // 8 MiB
+const SUB_READ_MAX: usize = 4 * 1024 * 1024; // 4 MiB per OS read call
+
+/// Multi-flight sequential read-only reader for a single `.gvp` pack shard (or chunk file).
+pub struct PackShardReader {
+    handles: Vec<File>,
+    file_len: u64,
+}
+
+impl PackShardReader {
+    /// Open `path` read-only with `FILE_FLAG_SEQUENTIAL_SCAN`.
+    /// Files >= `PARALLEL_READ_THRESHOLD` open `PACK_READ_STREAMS` independent handles
+    /// so Windows never serializes concurrent positioned reads inside the kernel.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let first = open_sequential_read(path)?;
+        let file_len = first.metadata()?.len();
+        let mut handles = Vec::with_capacity(PACK_READ_STREAMS);
+        handles.push(first);
+
+        if file_len >= PARALLEL_READ_THRESHOLD as u64 {
+            for _ in 1..PACK_READ_STREAMS {
+                match open_sequential_read(path) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        Ok(Self { handles, file_len })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.file_len == 0
+    }
+
+    /// Read exactly `dst.len()` bytes starting at `offset` directly into `dst`.
+    /// For reads >= `PARALLEL_READ_THRESHOLD`, splits `dst` into disjoint stripes read
+    /// concurrently across all open handles — zero copies, zero `unsafe`, zero locks.
+    pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        let end = offset.checked_add(dst.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
+        })?;
+        if end > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("read past EOF ({} > {})", end, self.file_len),
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+
+        let stream_count = self.handles.len();
+        if stream_count <= 1 || dst.len() < PARALLEL_READ_THRESHOLD {
+            return read_slice_exact_at(&self.handles[0], offset, dst);
+        }
+
+        let stripe_len = dst.len().div_ceil(stream_count);
+        let handles = &self.handles;
+
+        std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(stream_count);
+            for (i, stripe) in dst.chunks_mut(stripe_len).enumerate() {
+                let handle = &handles[i];
+                let stripe_offset = offset + (i as u64) * (stripe_len as u64);
+                joins.push(scope.spawn(move || read_slice_exact_at(handle, stripe_offset, stripe)));
+            }
+            let mut first_err: Option<io::Error> = None;
+            for j in joins {
+                match j.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some(io::Error::other("parallel reader worker panicked"));
+                    }
+                    _ => {}
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+fn read_slice_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        let to_read = dst.len().min(SUB_READ_MAX);
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(&mut dst[..to_read], offset)?
+        };
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut dst[..to_read], offset)?
+        };
+        #[cfg(not(any(windows, unix)))]
+        let n = {
+            let mut f = file;
+            use std::io::{Read, Seek, SeekFrom};
+            let _ = (&mut f, offset);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "positioned read unsupported on this platform",
+            ));
+        };
+
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading pack shard",
+            ));
+        }
+        offset = offset.saturating_add(n as u64);
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
 /// Write `contents` to a sibling temp file, fsync, and rename into place.
 pub fn atomic_write_file(target: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
@@ -298,5 +428,44 @@ mod tests {
 
         atomic_write_file(&target, b"second").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+    }
+
+    #[test]
+    fn parallel_pack_shard_reader_matches_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pack_000001.gvp");
+
+        // 11 MiB non-repeating pattern forces multi-handle striped reads (>= 8 MiB threshold)
+        // AND uneven stripe lengths (not divisible by 4).
+        let total_len = 11 * 1024 * 1024 + 137;
+        let mut expected = Vec::with_capacity(total_len);
+        let mut x: u64 = 0x517C_C1B7_2722_0A95;
+        for _ in 0..(total_len / 8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            expected.extend_from_slice(&x.to_le_bytes());
+        }
+        expected.resize(total_len, 0xA5);
+        fs::write(&path, &expected).unwrap();
+
+        let reader = PackShardReader::open(&path).unwrap();
+        assert_eq!(reader.len(), total_len as u64);
+
+        // Full multi-stripe parallel read
+        let mut full = vec![0u8; total_len];
+        reader.read_exact_at(0, &mut full).unwrap();
+        assert_eq!(full, expected);
+
+        // Sub-slice crossing stripe boundaries
+        let offset = 1_234_567u64;
+        let slice_len = 9 * 1024 * 1024 + 55;
+        let mut sub = vec![0u8; slice_len];
+        reader.read_exact_at(offset, &mut sub).unwrap();
+        assert_eq!(sub, expected[offset as usize..offset as usize + slice_len]);
+
+        // Past-EOF must fail loudly
+        let mut oob = vec![0u8; 64];
+        assert!(reader.read_exact_at(total_len as u64 - 16, &mut oob).is_err());
     }
 }

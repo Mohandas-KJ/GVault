@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
@@ -12,13 +12,11 @@ use anyhow::{bail, Context, Result};
 use crate::compression::CompressionAlgorithm;
 use crate::package::chunk::{is_safe_chunk_filename, pack_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, PackagePaths};
-use crate::utils::filesystem::{atomic_write_file, open_sequential_read};
+use crate::utils::filesystem::{atomic_write_file, PackShardReader};
 use crate::utils::hashing::{verify_bytes, verify_file_slice_hash};
 
 /// 4 MiB write buffer streams continuously over SMB2/3 with large sequential `WriteFile` calls.
 const PACK_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
-/// 4 MiB read buffer matches the pack writer for large sequential SMB2/3 reads.
-const PACK_READ_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Roll to a new pack shard at 4 GiB to stay friendly across SMB shares and filesystems.
 pub const MAX_PACK_SHARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Bounded read-ahead queue depth for pipelined final verification.
@@ -259,43 +257,27 @@ where
         let reader = scope.spawn(move || {
             for (fname, chunks) in work_items {
                 let path = data_dir.join(fname);
-                let file = match open_sequential_read(&path)
+                let shard = match PackShardReader::open(&path)
                     .with_context(|| format!("missing pack/chunk file {}", path.display()))
                 {
-                    Ok(f) => f,
+                    Ok(r) => r,
                     Err(e) => {
                         let _ = tx.send(Err(e));
                         return;
                     }
                 };
-                let file_len = match file.metadata() {
-                    Ok(m) => m.len(),
-                    Err(e) => {
-                        let _ = tx.send(Err(e.into()));
-                        return;
-                    }
-                };
-                let mut reader = BufReader::with_capacity(PACK_READ_BUF_BYTES, file);
+                let file_len = shard.len();
 
-                let mut cur_pos = 0u64;
                 for chunk in chunks {
-                    let end = match chunk.offset.checked_add(chunk.stored_size) {
-                        Some(v) if v <= file_len => v,
-                        _ => {
-                            let _ = tx.send(Err(anyhow::anyhow!(
-                                "chunk {} exceeds '{}' bounds (file len {})",
-                                chunk.id,
-                                fname,
-                                file_len
-                            )));
-                            return;
-                        }
-                    };
-                    if cur_pos != chunk.offset {
-                        if let Err(e) = reader.seek(SeekFrom::Start(chunk.offset)) {
-                            let _ = tx.send(Err(e.into()));
-                            return;
-                        }
+                    let end = chunk.offset.checked_add(chunk.stored_size);
+                    if !matches!(end, Some(v) if v <= file_len) {
+                        let _ = tx.send(Err(anyhow::anyhow!(
+                            "chunk {} exceeds '{}' bounds (file len {})",
+                            chunk.id,
+                            fname,
+                            file_len
+                        )));
+                        return;
                     }
                     // Reuse a recycled buffer to avoid per-chunk VirtualAlloc/memset(0)/page-fault churn.
                     let mut buf = pool_rx.recv().unwrap_or_default();
@@ -305,13 +287,12 @@ where
                     }
                     buf.resize(needed, 0);
 
-                    if let Err(e) = reader.read_exact(&mut buf).with_context(|| {
+                    if let Err(e) = shard.read_exact_at(chunk.offset, &mut buf).with_context(|| {
                         format!("failed reading chunk {} from '{}'", chunk.id, fname)
                     }) {
                         let _ = tx.send(Err(e));
                         return;
                     }
-                    cur_pos = end;
 
                     if tx
                         .send(Ok((chunk.id, chunk.stored_blake3.clone(), buf)))
