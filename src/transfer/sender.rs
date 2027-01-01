@@ -35,6 +35,9 @@ pub fn expected_chunk_count(total_raw_bytes: u64, chunk_size: u64) -> u64 {
 /// and emit completed `ManifestFileEntry` records (with whole-file BLAKE3 digests)
 /// into `file_tx`.
 ///
+/// Recycled `Vec<u8>` buffers are pulled from `pool_rx` when available to eliminate
+/// repeated multi-MB allocation / zero-fill page-fault churn.
+///
 /// Safety guarantees:
 /// - Opens every source file strictly read-only (`File::open`).
 /// - Sizes each read window to `min(remaining_file_bytes, remaining_chunk_space)`,
@@ -48,10 +51,17 @@ pub fn stream_source_chunks(
     chunk_size: u64,
     chunk_tx: mpsc::Sender<RawChunk>,
     file_tx: mpsc::Sender<ManifestFileEntry>,
+    pool_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let chunk_cap = chunk_size.max(1024) as usize;
-    let mut chunk_buf: Vec<u8> = Vec::with_capacity(chunk_cap);
+    let mut chunk_buf: Vec<u8> = pool_rx
+        .try_recv()
+        .unwrap_or_else(|_| Vec::with_capacity(chunk_cap));
+    chunk_buf.clear();
+    if chunk_buf.capacity() < chunk_cap {
+        chunk_buf.reserve(chunk_cap - chunk_buf.capacity());
+    }
     let mut next_chunk_id: u64 = 1;
 
     for entry in files {
@@ -119,7 +129,14 @@ pub fn stream_source_chunks(
                 });
 
                 if chunk_buf.len() == chunk_cap {
-                    let data = std::mem::replace(&mut chunk_buf, Vec::with_capacity(chunk_cap));
+                    let mut next_buf = pool_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(chunk_cap));
+                    next_buf.clear();
+                    if next_buf.capacity() < chunk_cap {
+                        next_buf.reserve(chunk_cap - next_buf.capacity());
+                    }
+                    let data = std::mem::replace(&mut chunk_buf, next_buf);
                     let raw_chunk = RawChunk {
                         id: next_chunk_id,
                         data,

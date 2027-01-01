@@ -2,8 +2,7 @@
 //! pipelined read-ahead package verifier, and atomic package finalizer.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
@@ -12,28 +11,36 @@ use anyhow::{bail, Context, Result};
 use crate::compression::CompressionAlgorithm;
 use crate::package::chunk::{is_safe_chunk_filename, pack_filename, ChunkRecord};
 use crate::package::manifest::{Manifest, PackagePaths};
-use crate::utils::filesystem::{atomic_write_file, SeqPackReader};
+use crate::utils::filesystem::{atomic_write_file, SeqPackReader, SeqPackWriter};
 use crate::utils::hashing::{verify_bytes, verify_file_slice_hash};
 
-/// 4 MiB write buffer streams continuously over SMB2/3 with large sequential `WriteFile` calls.
-const PACK_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Roll to a new pack shard at 4 GiB to stay friendly across SMB shares and filesystems.
 pub const MAX_PACK_SHARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Bounded read-ahead queue depth for pipelined final verification.
 const VERIFY_PIPE_DEPTH: usize = 4;
 
-/// Sequential pack-shard writer keeping ONE open `BufWriter<File>` on SMB.
+/// Result of appending one chunk to `PackWriter`, including the crash-safe completion watermark.
+pub struct AppendOutcome {
+    pub record: ChunkRecord,
+    /// True when the previous pack shard was fully drained & fsynced before opening a new shard.
+    pub rolled_previous_shard: bool,
+    /// Highest contiguous byte offset acknowledged by the OS/SMB stack in the active shard.
+    pub completed_offset: u64,
+}
+
+/// Sequential pack-shard writer keeping ONE open async overlapped handle on SMB (Windows)
+/// or a 4 MiB `BufWriter<File>` fallback on Linux/Unix.
 ///
-/// Eliminates thousands of per-chunk `Create` / `Close` / `Rename` round-trips,
-/// NTFS `$I30` directory locking, and SMB2 lease breaks — matching single-file copy speed
-/// while preserving independent per-chunk compression, BLAKE3 checksums, and resume.
+/// Eliminates both per-chunk `Create`/`Close`/`Rename` overhead and synchronous write
+/// stalls while preserving independent per-chunk compression, BLAKE3 checksums, and
+/// strictly crash-safe resume via the monotonic `completed_offset` watermark.
 pub struct PackWriter {
     data_dir: PathBuf,
     shard_id: u32,
     current_filename: String,
     current_path: PathBuf,
     current_offset: u64,
-    writer: BufWriter<File>,
+    writer: SeqPackWriter,
 }
 
 impl PackWriter {
@@ -44,23 +51,13 @@ impl PackWriter {
             .with_context(|| format!("failed to create '{}'", data_dir.display()))?;
         let filename = pack_filename(shard_id);
         let path = data_dir.join(&filename);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(false)
-            .open(&path)
-            .with_context(|| format!("failed to open pack shard '{}'", path.display()))?;
-
-        // Safely discard any trailing uncheckpointed bytes from a previous crash.
-        file.set_len(resume_end_offset).with_context(|| {
+        let writer = SeqPackWriter::open(&path, resume_end_offset).with_context(|| {
             format!(
-                "failed to position pack shard '{}' at offset {}",
+                "failed to open pack shard '{}' at offset {}",
                 path.display(),
                 resume_end_offset
             )
         })?;
-        let mut file = file;
-        file.seek(SeekFrom::Start(resume_end_offset))?;
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -68,7 +65,7 @@ impl PackWriter {
             current_filename: filename,
             current_path: path,
             current_offset: resume_end_offset,
-            writer: BufWriter::with_capacity(PACK_WRITE_BUF_BYTES, file),
+            writer,
         })
     }
 
@@ -85,26 +82,24 @@ impl PackWriter {
         bytes: &[u8],
         verify_after_write: bool,
         sync_per_chunk: bool,
-    ) -> Result<ChunkRecord> {
+    ) -> Result<AppendOutcome> {
         let stored_size = bytes.len() as u64;
+        let mut rolled_previous_shard = false;
 
-        // Roll shard cleanly before exceeding max shard size
+        // Roll shard cleanly before exceeding max shard size (drains & fsyncs previous shard).
         if self.current_offset > 0 && self.current_offset + stored_size > MAX_PACK_SHARD_BYTES {
             self.finish_current_shard()?;
+            rolled_previous_shard = true;
             let next_id = self.shard_id + 1;
             let next_name = pack_filename(next_id);
             let next_path = self.data_dir.join(&next_name);
-            let next_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&next_path)
+            let next_writer = SeqPackWriter::open(&next_path, 0)
                 .with_context(|| format!("failed to open pack shard '{}'", next_path.display()))?;
             self.shard_id = next_id;
             self.current_filename = next_name;
             self.current_path = next_path;
             self.current_offset = 0;
-            self.writer = BufWriter::with_capacity(PACK_WRITE_BUF_BYTES, next_file);
+            self.writer = next_writer;
         }
 
         let offset = self.current_offset;
@@ -116,12 +111,13 @@ impl PackWriter {
             .checked_add(stored_size)
             .context("pack offset overflow")?;
 
-        if sync_per_chunk || verify_after_write {
-            self.writer.flush()?;
-            if sync_per_chunk {
-                self.writer.get_ref().sync_all()?;
-            }
-        }
+        let completed_offset = if sync_per_chunk {
+            self.writer.sync_all()?
+        } else if verify_after_write {
+            self.writer.drain_all()?
+        } else {
+            self.writer.poll_completed_offset()?
+        };
 
         if verify_after_write {
             let valid = verify_file_slice_hash(
@@ -141,25 +137,28 @@ impl PackWriter {
             }
         }
 
-        Ok(ChunkRecord {
-            id,
-            filename: self.current_filename.clone(),
-            offset,
-            algorithm,
-            raw_size,
-            stored_size,
-            raw_blake3,
-            stored_blake3,
+        Ok(AppendOutcome {
+            record: ChunkRecord {
+                id,
+                filename: self.current_filename.clone(),
+                offset,
+                algorithm,
+                raw_size,
+                stored_size,
+                raw_blake3,
+                stored_blake3,
+            },
+            rolled_previous_shard,
+            completed_offset,
         })
     }
 
     fn finish_current_shard(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_all()?;
+        let _ = self.writer.sync_all()?;
         Ok(())
     }
 
-    /// Flush buffers and fsync the active pack shard once before final verification.
+    /// Flush all in-flight async writes and fsync the active pack shard before verification.
     pub fn finish(mut self) -> Result<()> {
         self.finish_current_shard()
     }
